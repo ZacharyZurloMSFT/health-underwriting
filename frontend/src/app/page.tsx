@@ -169,7 +169,11 @@ export default function Home() {
           headers: { 'Cache-Control': 'no-cache' },
         });
         if (!response.ok) {
-          setError('Failed to load applications');
+          setError(
+            response.status === 401 ? 'Your session could not be verified. Sign in again to continue.' :
+            response.status === 403 ? 'Your account does not have access to the insurance workbench.' :
+            'Failed to load applications. Try again in a moment.'
+          );
           setApplications([]);
           setLoading(false);
           return;
@@ -195,7 +199,7 @@ export default function Home() {
       }
     } catch (err) {
       console.error('Failed to load applications:', err);
-      setError('Failed to connect to API server');
+      setError('Could not connect to the workbench. Try again in a moment.');
       setApplications([]);
       setLoading(false);
     }
@@ -647,9 +651,11 @@ export default function Home() {
           <div className="flex-1 flex items-center justify-center">
             <div className="text-center">
               <p className="text-rose-500 mb-2">{error}</p>
-              <p className="text-slate-500 text-sm">
-                Make sure the API server is running on port 8000
-              </p>
+              {error.startsWith('Your session') && (
+                <a href="/.auth/login/aad?post_login_redirect_uri=%2F" className="block text-sm text-indigo-700 underline">
+                  Sign in again
+                </a>
+              )}
               <button
                 onClick={() => fetchApplications(true)}
                 className="mt-4 px-4 py-2 bg-indigo-500 text-white rounded-lg hover:bg-indigo-600 transition-colors"

@@ -47,3 +47,29 @@ def test_authentication_header_is_rejected_without_local_ingress(monkeypatch):
         assert client.get("/api/applications", headers={
             "x-ms-client-principal": principal("approved-tenant", "reviewer", [access.ADMIN]),
         }).status_code == 403
+
+
+def test_container_apps_bearer_principal_keeps_tenant_and_object_id_checks():
+    payload = {
+        "auth_typ": "Bearer",
+        "claims": [
+            {"typ": "tid", "val": "tenant-a"},
+            {"typ": "tid", "val": "tenant-a"},
+            {"typ": "http://schemas.microsoft.com/identity/claims/objectidentifier", "val": "reviewer-a"},
+            {"typ": "oid", "val": "reviewer-a"},
+            {"typ": "roles", "val": access.REVIEWER},
+        ],
+    }
+
+    def encode():
+        return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+
+    assert access.parse_easyauth(encode(), "tenant-a") == access.User(
+        "reviewer-a", frozenset({access.REVIEWER})
+    )
+    assert access.parse_easyauth(encode(), "tenant-b") is None
+    payload["auth_typ"] = "facebook"
+    assert access.parse_easyauth(encode(), "tenant-a") is None
+    payload["auth_typ"] = "Bearer"
+    payload["claims"].append({"typ": "oid", "val": "reviewer-b"})
+    assert access.parse_easyauth(encode(), "tenant-a") is None

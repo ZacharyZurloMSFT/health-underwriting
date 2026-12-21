@@ -3,6 +3,7 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ from app.storage import load_application
 
 ADMIN = "InsureAI.Admin"
 REVIEWER = "InsureAI.Reviewer"
+logger = logging.getLogger("underwriting_assistant.access")
+_EASY_AUTH_SCHEMES = {"aad", "azureactivedirectory", "bearer"}
 
 
 @dataclass(frozen=True)
@@ -32,21 +35,29 @@ class User:
 
 def parse_easyauth(principal: str, tenant_id: str) -> User | None:
     if not principal or len(principal) > 32_768 or not tenant_id:
+        logger.warning("Easy Auth principal missing or unusable: present=%s tenant_configured=%s",
+                       bool(principal), bool(tenant_id))
         return None
     try:
-        payload = json.loads(base64.b64decode(principal, validate=True))
-        if payload.get("auth_typ") != "aad":
-            return None
+        padded = principal + "=" * (-len(principal) % 4)
+        payload = json.loads(base64.b64decode(padded, altchars=b"-_", validate=True))
+        provider = payload.get("auth_typ") or payload.get("identityProvider")
         values: dict[str, list[str]] = {}
         for claim in payload["claims"]:
             values.setdefault(claim["typ"], []).append(claim["val"])
-        tenants = values.get("tid") or values.get("http://schemas.microsoft.com/identity/claims/tenantid")
-        oids = values.get("oid") or values.get("http://schemas.microsoft.com/identity/claims/objectidentifier")
-        if tenants != [tenant_id] or not oids or len(oids) != 1 or not oids[0]:
+        tenants = values.get("tid", []) + values.get("http://schemas.microsoft.com/identity/claims/tenantid", [])
+        oids = values.get("oid", []) + values.get("http://schemas.microsoft.com/identity/claims/objectidentifier", [])
+        # Container Apps can label its Entra principal Bearer; only the protected
+        # ingress's principal header is trusted, never a browser Authorization header.
+        if (not isinstance(provider, str) or provider.lower() not in _EASY_AUTH_SCHEMES
+                or set(tenants) != {tenant_id} or len(set(oids)) != 1
+                or not isinstance(oids[0], str) or not oids[0]):
+            logger.warning("Easy Auth principal rejected: unexpected scheme, tenant, or object ID")
             return None
         roles = frozenset(values.get("roles", []) + values.get("http://schemas.microsoft.com/ws/2008/06/identity/claims/role", []))
         return User(oids[0], roles)
     except (AttributeError, KeyError, TypeError, ValueError, binascii.Error):
+        logger.warning("Easy Auth principal could not be decoded")
         return None
 
 
