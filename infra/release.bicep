@@ -61,7 +61,27 @@ resource web 'Microsoft.App/containerApps@2026-01-01' = {
     }
     template: {
       containers: [
-        { name: 'web', image: '${registryHost}/${webImage}', resources: { cpu: json('0.25'), memory: '0.5Gi' } }
+        {
+          name: 'web'
+          image: '${registryHost}/${webImage}'
+          resources: { cpu: json('0.25'), memory: '0.5Gi' }
+          probes: [
+            {
+              type: 'Startup'
+              httpGet: { path: '/readyz', port: 3000 }
+              periodSeconds: 2
+              timeoutSeconds: 2
+              failureThreshold: 60
+            }
+            {
+              type: 'Readiness'
+              httpGet: { path: '/readyz', port: 3000 }
+              periodSeconds: 2
+              timeoutSeconds: 2
+              failureThreshold: 1
+            }
+          ]
+        }
         { name: 'api', image: '${registryHost}/${apiImage}', resources: { cpu: json('0.5'), memory: '1Gi' }, env: processEnv }
       ]
       scale: { minReplicas: 0, maxReplicas: 1 }
