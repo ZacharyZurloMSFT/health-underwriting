@@ -48,6 +48,7 @@ from app.access import install_access_control
 from app.pilot_state import PilotState
 from app.jobs import enqueue, namespace as jobs_namespace, new_job
 from app.rag.foundry_iq import PolicyEvidence, PolicyRetrievalError, endpoint as iq_endpoint, retrieve_policies
+from app.underwriting_evidence import CONSENT_LABEL, assess_evidence, consent_page_fingerprint, current_draft, held_draft
 
 import time
 
@@ -203,15 +204,18 @@ class Conversation(BaseModel):
     messages: List[ChatMessage]
 
 
-def draft_fingerprint(app_md: ApplicationMetadata) -> str | None:
-    if not app_md.risk_analysis:
+def draft_fingerprint(case_id: str, draft: dict | None) -> str | None:
+    if not draft:
         return None
-    payload = json.dumps(app_md.risk_analysis, sort_keys=True, default=str).encode("utf-8")
+    payload = json.dumps([case_id, draft], sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
 def application_to_dict(app_md: ApplicationMetadata) -> dict:
     """Convert ApplicationMetadata to JSON-serializable dict."""
+    gate = assess_evidence(app_md)
+    draft = current_draft(app_md, gate)
+    receipt = app_md.underwriting_consent or {}
     return {
         "id": app_md.id,
         "created_at": app_md.created_at,
@@ -232,10 +236,16 @@ def application_to_dict(app_md: ApplicationMetadata) -> dict:
         "extracted_fields": app_md.extracted_fields,
         "confidence_summary": app_md.confidence_summary,
         "analyzer_id_used": app_md.analyzer_id_used,
-        "risk_analysis": app_md.risk_analysis,
-        "draft_fingerprint": draft_fingerprint(app_md),
+        "risk_analysis": draft,
+        "draft_fingerprint": draft_fingerprint(app_md.id, draft),
+        "evidence_gate": {"blocked": gate.blocked, "missing": list(gate.missing)}
+        if app_md.persona == "underwriting" else None,
+        "consent_source": {"filename": receipt.get("filename"), "page_number": receipt.get("page_number")}
+        if receipt.get("source") == "document_review" and CONSENT_LABEL not in gate.missing else None,
         "review_history": app_md.review_history,
-        "agent_execution": app_md.agent_execution,  # Multi-agent workflow output for Agent Insights
+        "agent_execution": app_md.agent_execution if draft and not (
+            app_md.persona == "underwriting" and gate.blocked
+        ) else None,
         "processing_status": app_md.processing_status,
         "processing_error": app_md.processing_error,
     }
@@ -1017,13 +1027,45 @@ class RecordReviewRequest(BaseModel):
     rationale: str = Field(min_length=1, max_length=1000)
 
 
+class ConfirmConsentRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    page_number: int = Field(ge=1, le=2000)
+    affirmative_consent_reviewed: Literal[True]
+
+
+@app.put("/api/applications/{app_id}/verified-consent")
+async def record_verified_consent(app_id: str, proof: ConfirmConsentRequest, request: Request):
+    root = load_settings().app.storage_root
+    case = await asyncio.to_thread(load_application, root, app_id)
+    if not case or case.persona != "underwriting":
+        raise HTTPException(status_code=404, detail="Underwriting application not found")
+    if case.processing_status in {"analyzing", "extracting"}:
+        raise HTTPException(status_code=409, detail="Wait for document processing before confirming consent.")
+    fingerprint = consent_page_fingerprint(case, proof.filename, proof.page_number)
+    if not fingerprint:
+        raise HTTPException(status_code=422, detail="Select an extracted source page from a document on this case.")
+    case.underwriting_consent = {
+        "source": "document_review",
+        "filename": proof.filename,
+        "page_number": proof.page_number,
+        "page_fingerprint": fingerprint,
+        "reviewer_id": request.state.user.object_id,
+        "verified_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await asyncio.to_thread(save_application_metadata, root, case)
+    return application_to_dict(case)
+
+
 @app.post("/api/applications/{app_id}/review")
 async def record_review(app_id: str, review: RecordReviewRequest, request: Request):
     root = load_settings().app.storage_root
     case = await asyncio.to_thread(load_application, root, app_id)
     if not case:
         raise HTTPException(status_code=404, detail="Application not found")
-    if review.draft_id != draft_fingerprint(case):
+    gate = assess_evidence(case)
+    if case.persona == "underwriting" and gate.blocked and review.disposition != "request_information":
+        raise HTTPException(status_code=409, detail="Request more information until the required evidence is verified.")
+    if review.draft_id != draft_fingerprint(case.id, current_draft(case, gate)):
         raise HTTPException(status_code=409, detail="The draft changed. Refresh before reviewing.")
     if len(case.review_history) >= 50:
         raise HTTPException(status_code=409, detail="The pilot review history limit has been reached")
@@ -1040,6 +1082,16 @@ async def record_review(app_id: str, review: RecordReviewRequest, request: Reque
     case.review_history.append(event)
     await asyncio.to_thread(save_application_metadata, root, case)
     return event
+
+
+async def persist_risk_draft(root: str, case_id: str, evidence_fingerprint: str, draft: dict, execution: dict | None):
+    latest = await asyncio.to_thread(load_application, root, case_id)
+    if not latest or assess_evidence(latest).fingerprint != evidence_fingerprint:
+        raise HTTPException(status_code=409, detail="Evidence changed during analysis. Refresh the case before rerunning.")
+    draft["evidence_fingerprint"] = evidence_fingerprint
+    latest.risk_analysis = draft
+    latest.agent_execution = execution
+    await asyncio.to_thread(save_application_metadata, root, latest)
 
 
 @app.post("/api/applications/{app_id}/risk-analysis")
@@ -1069,17 +1121,18 @@ async def run_application_risk_analysis(app_id: str, use_demo: bool = False):
         if not app_md:
             raise HTTPException(status_code=404, detail="Application not found")
 
-        if not app_md.llm_outputs:
-            raise HTTPException(
-                status_code=400,
-                detail="No analysis outputs found. Run standard analysis first."
-            )
-        
         if app_md.persona != "underwriting":
             raise HTTPException(
                 status_code=400,
                 detail="Risk analysis is only available for underwriting applications."
             )
+
+        gate = assess_evidence(app_md)
+        if gate.blocked:
+            return {"application_id": app_id, "risk_analysis": held_draft(gate),
+                    "message": "Request more information", "execution_mode": "evidence_gate"}
+        if not app_md.llm_outputs:
+            raise HTTPException(status_code=400, detail="No analysis outputs found. Run standard analysis first.")
 
         # Check if agent execution is enabled
         agent_enabled = settings.agent.enabled
@@ -1129,16 +1182,10 @@ async def run_application_risk_analysis(app_id: str, use_demo: bool = False):
                 
                 # Convert agent output to legacy format for UI compatibility
                 risk_result = convert_agent_output_to_legacy_format(orchestrator_output, app_md)
-                
-                # Store the full orchestrator output for the Agent Insights page
-                app_md.agent_execution = {
+                await persist_risk_draft(settings.app.storage_root, app_id, gate.fingerprint, risk_result, {
                     "workflow_id": orchestrator_output.workflow_id,
-                    "orchestrator_output": orchestrator_output.model_dump(mode='json'),
-                }
-                
-                # Also store in the standard risk_analysis field
-                app_md.risk_analysis = risk_result
-                save_application_metadata(settings.app.storage_root, app_md)
+                    "orchestrator_output": orchestrator_output.model_dump(mode="json"),
+                })
                 
                 logger.info(
                     "Agent execution completed for %s - workflow_id=%s, agents=%d, time=%.2fms",
@@ -1156,6 +1203,8 @@ async def run_application_risk_analysis(app_id: str, use_demo: bool = False):
                     "workflow_id": orchestrator_output.workflow_id,
                 }
                 
+            except HTTPException:
+                raise
             except Exception as agent_err:
                 logger.error(
                     "Agent execution failed for %s: %s",
@@ -1172,8 +1221,9 @@ async def run_application_risk_analysis(app_id: str, use_demo: bool = False):
             logger.info("Executing legacy risk analysis for %s", app_id)
             
             risk_result = await asyncio.to_thread(
-                run_risk_analysis, settings, app_md
+                run_risk_analysis, settings, app_md, persist=False
             )
+            await persist_risk_draft(settings.app.storage_root, app_id, gate.fingerprint, risk_result, None)
             
             logger.info("Legacy risk analysis completed for application %s", app_id)
             return {
@@ -1222,14 +1272,20 @@ async def run_application_risk_analysis_stream(app_id: str, use_demo: bool = Fal
                 yield f"event: error\ndata: {json.dumps({'error': 'Application not found'})}\n\n"
                 return
             
-            if not app_md.llm_outputs:
-                yield f"event: error\ndata: {json.dumps({'error': 'No analysis outputs found. Run standard analysis first.'})}\n\n"
-                return
-            
             if app_md.persona != "underwriting":
                 yield f"event: error\ndata: {json.dumps({'error': 'Risk analysis is only available for underwriting applications.'})}\n\n"
                 return
-            
+
+            gate = assess_evidence(app_md)
+            if gate.blocked:
+                result = {"application_id": app_id, "risk_analysis": held_draft(gate),
+                          "execution_mode": "evidence_gate", "execution_records": []}
+                yield f"event: result\ndata: {json.dumps(result)}\n\n"
+                return
+            if not app_md.llm_outputs:
+                yield f"event: error\ndata: {json.dumps({'error': 'No analysis outputs found. Run standard analysis first.'})}\n\n"
+                return
+
             # Check if agent execution is enabled
             agent_enabled = settings.agent.enabled
             if not agent_enabled:
@@ -1264,7 +1320,11 @@ async def run_application_risk_analysis_stream(app_id: str, use_demo: bool = Fal
             if orchestrator_output:
                 # Convert to legacy format
                 risk_result = convert_agent_output_to_legacy_format(orchestrator_output, app_md)
-                
+                await persist_risk_draft(settings.app.storage_root, app_id, gate.fingerprint, risk_result, {
+                    "workflow_id": orchestrator_output.workflow_id,
+                    "orchestrator_output": orchestrator_output.model_dump(mode="json"),
+                })
+
                 result_data = {
                     "application_id": app_id,
                     "risk_analysis": risk_result,
@@ -1273,30 +1333,6 @@ async def run_application_risk_analysis_stream(app_id: str, use_demo: bool = Fal
                     "execution_records": [r.model_dump(mode='json') for r in orchestrator_output.execution_records],
                 }
                 
-                # ============================================================
-                # PERSISTENCE — save to Blob Storage BEFORE emitting result.
-                # The frontend refetches the app immediately after receiving
-                # the result event; if the save hasn't finished yet, the
-                # refetch returns stale data (no risk_analysis). This race
-                # condition is especially visible for large documents where
-                # the metadata blob upload takes longer.
-                # ============================================================
-                try:
-                    app_md.agent_execution = {
-                        "workflow_id": orchestrator_output.workflow_id,
-                        "orchestrator_output": orchestrator_output.model_dump(mode='json'),
-                    }
-                    app_md.risk_analysis = risk_result
-                    # Use asyncio.to_thread so the sync blob upload doesn't block the event loop
-                    await asyncio.to_thread(save_application_metadata, settings.app.storage_root, app_md)
-                    logger.info("Metadata saved to blob storage for %s", app_id)
-                except Exception as save_err:
-                    logger.warning("Failed to save metadata (non-fatal): %s", save_err)
-                
-                # ============================================================
-                # EMIT RESULT — after blob save so the frontend refetch is
-                # guaranteed to see the updated risk_analysis data.
-                # ============================================================
                 yield f"event: result\ndata: {json.dumps(result_data, default=str)}\n\n"
                 await asyncio.sleep(0)  # flush to client
                 
@@ -1429,7 +1465,8 @@ async def get_application_risk_analysis(app_id: str):
         if not app_md:
             raise HTTPException(status_code=404, detail="Application not found")
 
-        if not app_md.risk_analysis:
+        draft = current_draft(app_md, assess_evidence(app_md))
+        if not draft:
             raise HTTPException(
                 status_code=404,
                 detail="No risk analysis found. Run risk analysis first."
@@ -1437,7 +1474,7 @@ async def get_application_risk_analysis(app_id: str):
 
         return {
             "application_id": app_id,
-            "risk_analysis": app_md.risk_analysis,
+            "risk_analysis": draft,
         }
 
     except HTTPException:
@@ -3546,6 +3583,11 @@ async def _create_application_from_apple_health(
         status="completed",  # Mark as completed since we have full data
         files=[],  # No uploaded files
         persona="underwriting",  # SAME persona as underwriting
+        owner_object_id=session.owner_object_id,
+        underwriting_consent={
+            "source": "synthetic_applicant_session",
+            "verified_at": session.apple_health_consent_timestamp.isoformat(),
+        } if session.apple_health_connected and session.apple_health_consent_timestamp else None,
     )
     
     # Store the generated document markdown (like Content Understanding output)

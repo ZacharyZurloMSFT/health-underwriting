@@ -396,6 +396,14 @@ citations, and reviewer disposition separately. Use `--minimum-cases` and
 `--minimum-score` to set the release gate. Runtime format checks are not
 a substitute for this evaluation.
 
+The synthetic underwriting pilot holds decisions and pricing when consent or
+minimum applicant evidence is missing. For an uploaded application, a reviewer
+must verify affirmative consent against a specific extracted source page.
+Applicant name, date of birth, requested product, and coverage amount must be
+present in document extraction, not inferred from model summaries. Until then,
+the only reviewer disposition is **Request more information**. Sign-off and
+automated results are not coverage decisions.
+
 ## Quick Start
 
 ### Prerequisites

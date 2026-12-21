@@ -129,6 +129,7 @@ export interface PremiumRecommendation {
 }
 
 export interface RiskAnalysisResult {
+  disposition?: 'request_information';
   overall_risk_level: string;
   overall_rationale: string;
   findings: RiskFinding[];
@@ -165,6 +166,8 @@ export interface ApplicationMetadata {
   analyzer_id_used?: string;
   risk_analysis?: RiskAnalysis;
   draft_fingerprint?: string | null;
+  evidence_gate?: { blocked: boolean; missing: string[] } | null;
+  consent_source?: { filename: string; page_number: number } | null;
   review_history?: {
     draft_id: string;
     disposition: string;

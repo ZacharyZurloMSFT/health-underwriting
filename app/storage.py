@@ -121,6 +121,7 @@ class ApplicationMetadata:
     processing_job_id: Optional[str] = None
     extracted_job_id: Optional[str] = None
     completed_job_id: Optional[str] = None
+    underwriting_consent: Optional[Dict[str, Any]] = None
     review_history: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -285,6 +286,7 @@ def _dict_to_metadata(data: Dict[str, Any]) -> ApplicationMetadata:
         processing_job_id=data.get("processing_job_id"),
         extracted_job_id=data.get("extracted_job_id"),
         completed_job_id=data.get("completed_job_id"),
+        underwriting_consent=data.get("underwriting_consent"),
         review_history=data.get("review_history") or [],
     )
 

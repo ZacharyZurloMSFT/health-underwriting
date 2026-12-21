@@ -705,6 +705,8 @@ def run_underwriting_prompts(
 def run_risk_analysis(
     settings: Settings,
     app_md: ApplicationMetadata,
+    *,
+    persist: bool = True,
 ) -> Dict[str, Any]:
     """Run policy-based risk analysis on an already-analyzed application.
     
@@ -828,12 +830,9 @@ def run_risk_analysis(
         "usage": result.get("usage", {}),
     }
     
-    # Store risk analysis separately in the application metadata
-    if not hasattr(app_md, 'risk_analysis') or app_md.risk_analysis is None:
-        app_md.risk_analysis = {}
-    app_md.risk_analysis = risk_analysis_result
-    
-    save_application_metadata(settings.app.storage_root, app_md)
+    if persist:
+        app_md.risk_analysis = risk_analysis_result
+        save_application_metadata(settings.app.storage_root, app_md)
     logger.info("Risk analysis completed for application %s", app_md.id)
     
     return risk_analysis_result
