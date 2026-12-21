@@ -1,8 +1,12 @@
-from datetime import date
+from datetime import date, datetime, timezone
+import json
+from types import SimpleNamespace
 
+import httpx
 from fastapi.testclient import TestClient
 
 import api_server
+from app.agents import foundry_invoker
 from app.end_user.user_session import EndUserSessionStore
 from app.pilot_state import PilotState
 from app.rag.foundry_iq import PolicyEvidence
@@ -87,3 +91,39 @@ def test_review_evaluation_checks_fields_versions_and_disposition():
         },
     }])
     assert scores == {"cases": 1, "evidence": 0, "policy": 0, "disposition": 1}
+
+
+async def test_hosted_agent_can_send_nested_dates_and_timestamps(monkeypatch):
+    monkeypatch.setenv("AZURE_AI_PROJECT_ENDPOINT", "https://test.services.ai.azure.com/api/projects/test")
+
+    class TestCredential:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def get_token(self, _):
+            return SimpleNamespace(token="test-token")
+
+    def handle_request(request):
+        payload = json.loads(request.content)
+        assert request.url.path.endswith("/endpoint/protocols/invocations")
+        assert payload["operation"] == "evidence"
+        assert payload["context"] == {
+            "profile": {"date_of_birth": "1980-01-02"},
+            "metrics": {"collection_timestamp": "2026-12-21T12:00:00+00:00"},
+        }
+        return httpx.Response(200, json={"result": {"risk_indicators": [], "summary": "No indicators"}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle_request))
+    monkeypatch.setattr(foundry_invoker.httpx, "AsyncClient", lambda **_: client)
+    monkeypatch.setattr(foundry_invoker, "DefaultAzureCredential", TestCredential)
+    result = await foundry_invoker.FoundryAgentInvoker().invoke_agent(
+        "health_data_analysis",
+        "Analyze synthetic evidence",
+        {"profile": {"date_of_birth": date(1980, 1, 2)},
+         "metrics": {"collection_timestamp": datetime(2026, 12, 21, 12, tzinfo=timezone.utc)}},
+    )
+    assert result.success
+    assert result.parsed_output["summary"] == "No indicators"

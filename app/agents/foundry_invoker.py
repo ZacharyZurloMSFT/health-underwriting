@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -12,6 +13,9 @@ from urllib.parse import urlsplit
 import httpx
 from azure.identity.aio import DefaultAzureCredential
 from azure.core.exceptions import AzureError
+from fastapi.encoders import jsonable_encoder
+
+logger = logging.getLogger("underwriting_assistant.foundry_invoker")
 
 
 @dataclass
@@ -52,20 +56,26 @@ class FoundryAgentInvoker:
         endpoint = f"{self.project_endpoint}/agents/{name}/endpoint/protocols/invocations"
         started = monotonic()
         try:
+            payload = jsonable_encoder({"operation": operation, "prompt": prompt, "context": context or {}})
+        except (TypeError, ValueError) as exc:
+            logger.warning("Hosted agent input serialization failed: agent=%s error=%s", name, type(exc).__name__)
+            return AgentInvocationResult(False, error="Hosted agent input could not be serialized")
+        try:
             async with DefaultAzureCredential() as credential, httpx.AsyncClient(timeout=95) as client:
                 token = await credential.get_token("https://ai.azure.com/.default")
                 response = await client.post(
                     endpoint, params={"api-version": "v1"},
                     headers={"Authorization": f"Bearer {token.token}"},
-                    json={"operation": operation, "prompt": prompt, "context": context or {}},
+                    json=payload,
                 )
                 response.raise_for_status()
                 envelope = response.json()
                 parsed = envelope["result"]
                 if not isinstance(parsed, dict):
                     raise ValueError("Expected an object")
-        except (AzureError, httpx.HTTPError, ValueError, KeyError) as exc:
+        except (AzureError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            logger.warning("Hosted agent invocation failed: agent=%s status=%s", name, status)
             return AgentInvocationResult(False, error=f"Hosted agent returned {status}")
         return AgentInvocationResult(
             True, response=json.dumps(parsed), parsed_output=parsed,

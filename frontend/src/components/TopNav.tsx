@@ -43,7 +43,9 @@ export default function TopNav({
   const { flags } = useFeatureFlagsContext();
   
   const hasDocuments = selectedApp?.files && selectedApp.files.length > 0;
-  const hasSourcePages = selectedApp?.markdown_pages && selectedApp.markdown_pages.length > 0;
+  const hasSourcePages = Array.isArray(selectedApp?.markdown_pages)
+    ? selectedApp.markdown_pages.length > 0
+    : Boolean(selectedApp?.document_markdown);
   
   // Check if this is an Apple Health application
   const isAppleHealthApp = selectedApp?.llm_outputs?.is_apple_health === true || 

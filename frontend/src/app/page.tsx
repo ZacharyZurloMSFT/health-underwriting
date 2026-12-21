@@ -50,6 +50,7 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<ViewType>('overview');
+  const [sourcePagesError, setSourcePagesError] = useState(false);
   const [isPolicyReportOpen, setIsPolicyReportOpen] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
   const { currentPersona, personaConfig } = usePersona();
@@ -210,6 +211,31 @@ export default function Home() {
     fetchApplications();
   }, [fetchApplications]);
 
+  const sourceAppId = selectedApp?.id;
+  const sourcePagesLoaded = Array.isArray(selectedApp?.markdown_pages);
+  useEffect(() => {
+    if (activeView !== 'source' || !sourceAppId || sourcePagesLoaded) return;
+    const controller = new AbortController();
+    async function loadSourcePages(appId: string) {
+      try {
+        const response = await fetch(`/api/applications/${encodeURIComponent(appId)}`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`Source pages request failed: ${response.status}`);
+        const details: ApplicationMetadata = await response.json();
+        if (controller.signal.aborted) return;
+        const pages = details.markdown_pages ?? [];
+        const cached = appCacheRef.current[appId];
+        if (cached) appCacheRef.current[appId] = { ...cached, markdown_pages: pages };
+        setSelectedApp(current => current?.id === appId ? { ...current, markdown_pages: pages } : current);
+      } catch {
+        if (!controller.signal.aborted) setSourcePagesError(true);
+      }
+    }
+    void loadSourcePages(sourceAppId);
+    return () => controller.abort();
+  }, [activeView, sourceAppId, sourcePagesLoaded]);
+
   const renderMainContent = () => {
     if (!selectedApp) return null;
 
@@ -237,7 +263,9 @@ export default function Home() {
       case 'source':
         return (
           <div className="flex-1 overflow-auto p-6 h-full">
-            <SourcePagesPanel pages={selectedApp.markdown_pages || []} />
+            {sourcePagesError ? <p role="alert">Could not load source pages. Select another view and try again.</p>
+              : sourcePagesLoaded ? <SourcePagesPanel pages={selectedApp.markdown_pages || []} />
+              : <LoadingSpinner />}
           </div>
         );
       case 'overview':
@@ -633,7 +661,10 @@ export default function Home() {
           selectedApp={selectedApp || undefined}
           activeView={activeView}
           onSelectApp={loadApplication}
-          onChangeView={setActiveView}
+          onChangeView={view => {
+            setSourcePagesError(false);
+            setActiveView(view);
+          }}
           isApplicantMode={isApplicantMode}
         />
       )}
