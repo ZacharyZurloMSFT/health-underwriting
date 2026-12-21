@@ -93,6 +93,18 @@ def test_review_evaluation_checks_fields_versions_and_disposition():
     assert scores == {"cases": 1, "evidence": 0, "policy": 0, "disposition": 1}
 
 
+def test_unconfigured_claims_cannot_accept_work(monkeypatch):
+    monkeypatch.setenv("INSUREAI_LOCAL_DEMO", "true")
+    monkeypatch.setenv("DATABASE_BACKEND", "json")
+    monkeypatch.setenv("AUTO_CLAIMS_ENABLED", "true")
+    monkeypatch.delenv("CONTAINER_APP_NAME", raising=False)
+    client = TestClient(api_server.app, client=("127.0.0.1", 9001))
+    assert client.get("/api/config/features").json()["automotive_claims_enabled"] is False
+    response = client.get("/api/claims/pending")
+    assert response.status_code == 503
+    assert "not configured" in response.json()["detail"]
+
+
 async def test_hosted_agent_can_send_nested_dates_and_timestamps(monkeypatch):
     monkeypatch.setenv("AZURE_AI_PROJECT_ENDPOINT", "https://test.services.ai.azure.com/api/projects/test")
 

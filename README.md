@@ -404,6 +404,15 @@ present in document extraction, not inferred from model summaries. Until then,
 the only reviewer disposition is **Request more information**. Sign-off and
 automated results are not coverage decisions.
 
+Open **Agent Insights** in the workbench header to run the selected sample
+case. The run controls stay disabled until the required evidence has been
+verified. **Run Orchestration** calls the hosted agents; **Demo Mode** uses
+local logic.
+
+Automotive Claims is unavailable in deployments without its PostgreSQL
+backend. Its legacy upload and processing endpoints are not a complete claims
+workflow; enabling the database alone does not make claims processing ready.
+
 ## Quick Start
 
 ### Prerequisites

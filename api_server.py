@@ -15,7 +15,7 @@ from typing import Dict, List, Literal, Optional
 from urllib.parse import quote
 
 import requests
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -77,10 +77,20 @@ install_access_control(app)
 async def liveness():
     return {"status": "ok"}
 
+
+def automotive_claims_configured(settings) -> bool:
+    return settings.automotive_claims.enabled and settings.database.backend == "postgresql"
+
+
+def require_automotive_claims_backend():
+    if not automotive_claims_configured(load_settings()):
+        raise HTTPException(status_code=503, detail="Automotive Claims is not configured in this deployment.")
+
+
 # Include modular routers (lazy loading to avoid circular imports)
 try:
     from app.claims.api import router as claims_api_router
-    app.include_router(claims_api_router)
+    app.include_router(claims_api_router, dependencies=[Depends(require_automotive_claims_backend)])
     logger.info("Claims API router registered")
 except ImportError as e:
     logger.warning("Claims API router not available: %s", e)
@@ -1512,7 +1522,7 @@ async def get_feature_flags():
         return {
             "agent_execution_enabled": settings.agent.enabled,
             "rag_enabled": settings.rag.enabled,
-            "automotive_claims_enabled": settings.automotive_claims.enabled,
+            "automotive_claims_enabled": automotive_claims_configured(settings),
         }
     except Exception as e:
         logger.error("Failed to get feature flags: %s", e)

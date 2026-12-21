@@ -169,6 +169,15 @@ export default function TopNav({
 
         {/* Right Side Actions */}
         <div className="flex items-center gap-4">
+          {flags.agent_execution_enabled && !isApplicantMode && (
+            <Link
+              href={selectedApp?.persona === 'underwriting' ? `/agents?app=${encodeURIComponent(selectedApp.id)}` : '/agents'}
+              className="flex items-center gap-2 px-3 py-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
+            >
+              <Bot className="w-4 h-4" />
+              <span className="text-sm">Agent Insights</span>
+            </Link>
+          )}
           <Link
             href="/user"
             className="flex items-center gap-2 px-3 py-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"

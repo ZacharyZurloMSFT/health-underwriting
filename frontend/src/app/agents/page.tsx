@@ -18,8 +18,10 @@ import type { OrchestratorOutput } from '@/lib/agentTypes';
 interface Application {
   id: string;
   created_at: string;
+  external_reference?: string;
   persona: string;
   status: string;
+  evidence_gate?: { blocked: boolean; missing: string[] } | null;
   llm_outputs: {
     is_apple_health?: boolean;
     workflow_type?: string;
@@ -43,6 +45,8 @@ export default function AgentsPage() {
   const [agentProgress, setAgentProgress] = useState<AgentProgressEvent[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const selectedApp = applications.find(app => app.id === selectedAppId);
+  const canRun = selectedApp?.evidence_gate?.blocked === false && !!selectedApp.llm_outputs;
 
   // Load applications with agent execution data
   useEffect(() => {
@@ -61,10 +65,13 @@ export default function AgentsPage() {
         
         setApplications(underwritingApps);
         
-        // If we have apps, fetch details for the first one to check for agent_execution
+        const requested = new URLSearchParams(window.location.search).get('app');
         if (underwritingApps.length > 0) {
-          // Fetch full details for apps to check agent_execution
-          const detailsPromises = underwritingApps.slice(0, 5).map(async (app: Application) => {
+          const requestedApp = underwritingApps.find((app: Application) => app.id === requested);
+          const initialApps: Application[] = requestedApp
+            ? [requestedApp, ...underwritingApps.filter((app: Application) => app.id !== requested).slice(0, 4)]
+            : underwritingApps.slice(0, 5);
+          const detailsPromises = initialApps.map(async (app: Application) => {
             try {
               const detailRes = await fetch(`/api/applications/${app.id}`);
               if (detailRes.ok) {
@@ -77,23 +84,18 @@ export default function AgentsPage() {
           });
           
           const details = await Promise.all(detailsPromises);
-          const appsWithDetails = underwritingApps.map((app: Application, idx: number) => {
-            if (idx < 5 && details[idx]) {
-              return { ...app, ...details[idx] };
-            }
-            return app;
-          });
+          const byId = new Map(details.filter(Boolean).map((detail: Application) => [detail.id, detail]));
+          const appsWithDetails: Application[] = underwritingApps.map((app: Application) => ({
+            ...app, ...byId.get(app.id),
+          }));
           
           setApplications(appsWithDetails);
           
-          // Auto-select first app with agent_execution, or first app
-          const appWithExecution = appsWithDetails.find((app: Application) => app.agent_execution);
-          if (appWithExecution) {
-            setSelectedAppId(appWithExecution.id);
-            setOrchestratorOutput(appWithExecution.agent_execution?.orchestrator_output || null);
-          } else {
-            setSelectedAppId(underwritingApps[0].id);
-          }
+          const initial = appsWithDetails.find(app => app.id === requested)
+            ?? appsWithDetails.find(app => app.evidence_gate?.blocked === false)
+            ?? appsWithDetails[0];
+          setSelectedAppId(initial.id);
+          setOrchestratorOutput(initial.agent_execution?.orchestrator_output ?? null);
         }
       } catch (err) {
         console.error('Failed to load applications:', err);
@@ -117,6 +119,10 @@ export default function AgentsPage() {
   const runOrchestration = async (useDemo: boolean = false) => {
     if (!selectedAppId) {
       setError('Please select an application first');
+      return;
+    }
+    if (!canRun) {
+      setError('Complete document analysis and verify all required evidence before running agents.');
       return;
     }
 
@@ -162,25 +168,17 @@ export default function AgentsPage() {
       try {
         const data = JSON.parse(event.data);
         
-        // Fetch the full orchestrator output
-        const appResponse = await fetch(`/api/applications/${selectedAppId}`);
-        if (appResponse.ok) {
-          const appData = await appResponse.json();
-          if (appData.agent_execution?.orchestrator_output) {
-            setOrchestratorOutput(appData.agent_execution.orchestrator_output);
-          }
+        if (data.execution_mode === 'evidence_gate') {
+          setExecutionMode(null);
+          setError('This case now needs more information. Reopen it before running agents.');
         }
-
-        // Update the applications list
-        setApplications(prev => 
-          prev.map(app => 
-            app.id === selectedAppId 
-              ? { ...app, agent_execution: { workflow_id: data.workflow_id, orchestrator_output: data } }
-              : app
-          )
-        );
+        const appResponse = await fetch(`/api/applications/${selectedAppId}`);
+        if (!appResponse.ok) throw new Error('Could not load the saved run');
+        const appData: Application = await appResponse.json();
+        setOrchestratorOutput(appData.agent_execution?.orchestrator_output ?? null);
+        setApplications(prev => prev.map(app => app.id === selectedAppId ? { ...app, ...appData } : app));
       } catch (err) {
-        console.error('Failed to parse result event:', err);
+        setError(err instanceof Error ? err.message : 'Could not load the saved run');
       } finally {
         eventSource.close();
         setLoading(false);
@@ -240,11 +238,22 @@ export default function AgentsPage() {
     setSelectedAppId(appId);
     setOrchestratorOutput(null);
     setAgentProgress([]);
+    setError(null);
     
     // Check if this app already has agent execution data
     const app = applications.find(a => a.id === appId);
     if (app?.agent_execution?.orchestrator_output) {
       setOrchestratorOutput(app.agent_execution.orchestrator_output);
+    }
+    if (app?.evidence_gate === undefined) {
+      try {
+        const response = await fetch(`/api/applications/${appId}?exclude=markdown_pages`);
+        if (!response.ok) throw new Error('Could not check this application’s evidence.');
+        const detail: Application = await response.json();
+        setApplications(prev => prev.map(candidate => candidate.id === appId ? { ...candidate, ...detail } : candidate));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not check this application’s evidence.');
+      }
     }
   };
 
@@ -277,7 +286,7 @@ export default function AgentsPage() {
         {/* Control Panel */}
         <div className="bg-white rounded-xl border border-slate-200 p-6 mb-8 shadow-sm">
           <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500 mb-4">
-            Run Multi-Agent Orchestration on Real Application Data
+            Run underwriting orchestration with sample data
           </h2>
           
           <div className="flex flex-col sm:flex-row gap-4">
@@ -311,7 +320,7 @@ export default function AgentsPage() {
                       <div className="flex items-center gap-2">
                         <FileText className="w-4 h-4 text-slate-400" />
                         <span className="font-medium text-sm text-slate-900 truncate">
-                          {app.id.slice(0, 8)}
+                          {app.external_reference || app.id.slice(0, 8)}
                         </span>
                         {app.agent_execution && (
                           <span className="ml-auto text-xs bg-green-100 text-green-700 px-2 py-0.5 rounded-full">
@@ -333,10 +342,10 @@ export default function AgentsPage() {
               {/* Demo Mode Button */}
               <button
                 onClick={() => runOrchestration(true)}
-                disabled={loading || !selectedAppId}
+                disabled={loading || !canRun}
                 className={`
                   flex items-center gap-2 px-5 py-3 rounded-lg font-medium transition-all
-                  ${loading || !selectedAppId
+                  ${loading || !canRun
                     ? 'bg-slate-100 text-slate-400 cursor-not-allowed' 
                     : 'bg-amber-500 text-white hover:bg-amber-600 shadow-lg shadow-amber-200'
                   }
@@ -359,10 +368,10 @@ export default function AgentsPage() {
               {/* Foundry Mode Button */}
               <button
                 onClick={() => runOrchestration(false)}
-                disabled={loading || !selectedAppId}
+                disabled={loading || !canRun}
                 className={`
                   flex items-center gap-2 px-6 py-3 rounded-lg font-medium transition-all
-                  ${loading || !selectedAppId
+                  ${loading || !canRun
                     ? 'bg-slate-100 text-slate-400 cursor-not-allowed' 
                     : 'bg-indigo-600 text-white hover:bg-indigo-700 shadow-lg shadow-indigo-200'
                   }
@@ -387,6 +396,12 @@ export default function AgentsPage() {
                 )}
               </button>
             </div>
+            {selectedApp?.evidence_gate?.blocked && (
+              <p className="mt-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">
+                Request more information before running agents: {selectedApp.evidence_gate.missing.join(', ')}.{' '}
+                <Link href={`/?app=${encodeURIComponent(selectedApp.id)}`} className="font-medium underline">Open the case</Link>
+              </p>
+            )}
           </div>
         </div>
 
