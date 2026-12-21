@@ -40,7 +40,7 @@ class EmbeddingService:
     MAX_BATCH_SIZE = 100
     
     # Azure OpenAI cognitive services scope for Azure AD auth
-    AZURE_OPENAI_SCOPE = "https://cognitiveservices.azure.com/.default"
+    AZURE_OPENAI_SCOPE = "https://ai.azure.com/.default"
     
     def __init__(
         self,
@@ -183,12 +183,11 @@ class EmbeddingService:
             )
         
         # Build request
-        url = f"{self.settings.endpoint}/openai/deployments/{self.embedding_deployment}/embeddings"
-        params = {"api-version": self.settings.api_version}
+        url = f"{self.settings.endpoint}/openai/v1/embeddings"
         headers = self._get_auth_headers()
         payload = {
             "input": texts,
-            "model": self.model,
+            "model": self.embedding_deployment,
         }
         
         # Add dimensions if not default (for newer models)
@@ -201,7 +200,6 @@ class EmbeddingService:
             try:
                 response = requests.post(
                     url,
-                    params=params,
                     headers=headers,
                     json=payload,
                     timeout=60,

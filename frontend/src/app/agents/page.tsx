@@ -135,7 +135,7 @@ export default function AgentsPage() {
 
     // Use the streaming endpoint with SSE
     // Connect directly to backend (port 8000) to avoid Next.js proxy buffering SSE events
-    const backendUrl = `http://localhost:8000/api/applications/${selectedAppId}/risk-analysis-stream?use_demo=${useDemo}`;
+    const backendUrl = `/api/applications/${selectedAppId}/risk-analysis-stream?use_demo=${useDemo}`;
     
     console.log('[SSE] Connecting to:', backendUrl);
     const eventSource = new EventSource(backendUrl);

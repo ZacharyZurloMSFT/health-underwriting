@@ -90,7 +90,7 @@ export default function EndUserDashboard({ session, connectionResult, onLogout }
 
     try {
       // Use SSE for real-time progress - connect directly to backend to avoid Next.js proxy buffering
-      const backendUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+      const backendUrl = '';
       const eventSource = new EventSource(
         `${backendUrl}/api/end-user/run-risk-analysis-stream/${session.session_id}`
       );

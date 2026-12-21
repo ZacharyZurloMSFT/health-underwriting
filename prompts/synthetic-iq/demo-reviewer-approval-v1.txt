@@ -1,0 +1,5 @@
+Title: Synthetic reviewer approval policy
+Policy ID: DEMO-APPROVAL-001
+Version: 1.0
+This is not a real insurance policy and must not be used to rate, decline, or bind coverage.
+Label each machine-generated assessment as a draft. A reviewer must see the source reference, policy identifier and version, and any unresolved evidence. Only a reviewer may finalize the decision. No message can be sent based solely on a draft.

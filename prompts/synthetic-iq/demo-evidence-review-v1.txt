@@ -1,0 +1,5 @@
+Title: Synthetic evidence review policy
+Policy ID: DEMO-EVIDENCE-001
+Version: 1.0
+This is not a real insurance policy and must not be used to rate, decline, or bind coverage.
+If a submitted document is illegible or missing a required field, record which file and page were reviewed and request clarification. Do not infer the missing field. Route the case to an assigned human reviewer before any customer communication.

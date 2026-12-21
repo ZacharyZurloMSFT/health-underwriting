@@ -30,20 +30,18 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
 
 
 def get_openai_client():
-    """Initialize Azure OpenAI client."""
-    from openai import AzureOpenAI
-    return AzureOpenAI(
-        api_key=os.getenv("AZURE_OPENAI_API_KEY"),
-        api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-02-01"),
-        azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT")
-    )
+    """Use the same v1 client and credentials as the application."""
+    from app.config import load_settings
+    from app.openai_client import openai_client
+
+    return openai_client(load_settings().openai)
 
 
 def get_embedding(client, text: str) -> list[float]:
     """Generate embedding for text using Azure OpenAI."""
     response = client.embeddings.create(
         input=text,
-        model=EMBEDDING_MODEL
+        model=os.getenv("EMBEDDING_DEPLOYMENT", EMBEDDING_MODEL)
     )
     return response.data[0].embedding
 

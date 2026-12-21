@@ -321,7 +321,7 @@ export default function ChatDrawer({
 
     setIsLoadingConversation(true);
     try {
-      const backendUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+      const backendUrl = '';
       const response = await fetch(
         `${backendUrl}/api/applications/${applicationId}/conversations/${convId}`
       );
@@ -388,7 +388,7 @@ export default function ChatDrawer({
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 120000);
 
-      const backendUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+      const backendUrl = '';
       const response = await fetch(
         `${backendUrl}/api/applications/${applicationId}/conversations`,
         {

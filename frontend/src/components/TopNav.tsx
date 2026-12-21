@@ -203,7 +203,7 @@ export default function TopNav({
             >
               <item.icon className="w-4 h-4" />
               <span>{item.label}</span>
-              {item.count !== undefined && item.count > 0 && (
+              {'count' in item && item.count !== undefined && item.count > 0 && (
                 <span className="ml-1 px-1.5 py-0.5 bg-slate-200 text-slate-600 text-xs rounded">
                   {item.count}
                 </span>

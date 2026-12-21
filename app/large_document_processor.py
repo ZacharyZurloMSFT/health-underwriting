@@ -104,24 +104,24 @@ def _get_default_prompts() -> Dict[str, Any]:
 
 def detect_processing_mode(
     document_markdown: str,
-    threshold_kb: int = 1500,
+    threshold_tokens: int = 64_000,
 ) -> str:
     """Determine if document needs large document processing.
     
     Args:
         document_markdown: The full document markdown content
-        threshold_kb: Size threshold in KB (default 1500KB / 1.5MB)
+        threshold_tokens: Token budget allowed for a single document context
         
     Returns:
-        'large_document' if size >= threshold, 'standard' otherwise
+        'large_document' if the document meets or exceeds the token budget
     """
-    size_bytes = len(document_markdown.encode('utf-8'))
-    size_kb = size_bytes / 1024
-    
-    mode = "large_document" if size_kb >= threshold_kb else "standard"
+    import tiktoken
+
+    tokens = len(tiktoken.get_encoding("o200k_base").encode_ordinary(document_markdown))
+    mode = "large_document" if tokens >= threshold_tokens else "standard"
     logger.info(
-        "Document size: %.1f KB, threshold: %d KB, mode: %s",
-        size_kb, threshold_kb, mode
+        "Document context: %d tokens, budget: %d tokens, mode: %s",
+        tokens, threshold_tokens, mode
     )
     
     return mode

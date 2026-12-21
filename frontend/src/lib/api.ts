@@ -26,7 +26,7 @@ import type {
 } from './types';
 
 // Backend API base URL - can be configured via environment variable
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+const API_BASE_URL = '';
 
 /**
  * Custom error class for API errors
@@ -178,7 +178,9 @@ export async function startProcessing(appId: string): Promise<ApplicationMetadat
  * Extract patient info from application metadata
  */
 export function extractPatientInfo(app: ApplicationMetadata): PatientInfo {
-  const fields = app.extracted_fields || {};
+  const fields: Record<string, unknown> = app.extracted_fields || {};
+  const fieldText = (value: unknown): string =>
+    typeof value === 'string' || typeof value === 'number' ? String(value) : 'N/A';
   
   const getValue = (key: string): string => {
     // Handle both object format {field_name, value} and simple key-value format
@@ -188,27 +190,16 @@ export function extractPatientInfo(app: ApplicationMetadata): PatientInfo {
       if (fieldKey === key || fieldKey.toLowerCase().includes(key.toLowerCase())) {
         // If fieldVal is an object with a 'value' property, extract that
         if (typeof fieldVal === 'object' && fieldVal !== null) {
-          const obj = fieldVal as any;
-          // Check for 'value' property (common in extracted_fields format)
-          if ('value' in obj) {
-            return obj.value?.toString() || 'N/A';
-          }
-          // Check for 'field_name' property (Content Understanding format)
-          if ('field_name' in obj && 'value' in obj) {
-            return obj.value?.toString() || 'N/A';
-          }
-          // For other objects, don't return [object Object]
-          return 'N/A';
+          return 'value' in fieldVal ? fieldText(fieldVal.value) : 'N/A';
         }
         // Simple string/number value
-        return fieldVal?.toString() || 'N/A';
+        return fieldText(fieldVal);
       }
       // Also check if it's an object with field_name property
-      if (typeof fieldVal === 'object' && fieldVal !== null) {
-        const obj = fieldVal as any;
-        if (obj.field_name === key || obj.field_name?.includes?.(key)) {
-          return obj.value?.toString() || 'N/A';
-        }
+      if (typeof fieldVal === 'object' && fieldVal !== null
+          && 'field_name' in fieldVal && typeof fieldVal.field_name === 'string'
+          && fieldVal.field_name.includes(key) && 'value' in fieldVal) {
+        return fieldText(fieldVal.value);
       }
     }
     return 'N/A';
@@ -233,8 +224,16 @@ export function extractPatientInfo(app: ApplicationMetadata): PatientInfo {
   
   // Parse from LLM outputs if not found
   const customerProfile = app.llm_outputs?.application_summary?.customer_profile?.parsed;
-  const patientProfile = app.llm_outputs?.patient_profile;
-  const patientSummary = app.llm_outputs?.patient_summary;
+  const readProfile = (value: unknown): Record<string, string> | undefined => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    return Object.fromEntries(
+      Object.entries(value).filter(([, entry]) =>
+        typeof entry === 'string' || typeof entry === 'number'
+      ).map(([name, entry]) => [name, String(entry)])
+    );
+  };
+  const patientProfile = readProfile(app.llm_outputs?.patient_profile);
+  const patientSummary = readProfile(app.llm_outputs?.patient_summary);
   
   // Try customer_profile key_fields first
   if (customerProfile) {
@@ -249,13 +248,13 @@ export function extractPatientInfo(app: ApplicationMetadata): PatientInfo {
       }
     }
     // Also check direct properties
-    if (name === 'N/A' && customerProfile.full_name) {
+    if (name === 'N/A' && typeof customerProfile.full_name === 'string') {
       name = customerProfile.full_name;
     }
-    if (gender === 'N/A' && customerProfile.gender) {
+    if (gender === 'N/A' && typeof customerProfile.gender === 'string') {
       gender = customerProfile.gender;
     }
-    if (occupation === 'N/A' && customerProfile.occupation) {
+    if (occupation === 'N/A' && typeof customerProfile.occupation === 'string') {
       occupation = customerProfile.occupation;
     }
   }
@@ -1071,7 +1070,7 @@ export async function uploadClaimFiles(claimId: string, files: File[]): Promise<
     formData.append('files', file);
   });
 
-  const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+  const baseUrl = '';
   const response = await fetch(`${baseUrl}/api/claims/${claimId}/upload`, {
     method: 'POST',
     body: formData,

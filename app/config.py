@@ -70,10 +70,11 @@ class ContentUnderstandingSettings:
     analyzer_id: str
     api_version: str = "2025-11-01"
     completion_deployment: Optional[str] = None
+    completion_model: str = "prebuilt-analyzer-completion"
     embedding_deployment: Optional[str] = None
     use_azure_ad: bool = False  # Use Azure AD authentication instead of subscription key
     enable_confidence_scores: bool = True  # Enable confidence scoring for field extraction
-    custom_analyzer_id: str = "underwritingAnalyzer"  # Default custom analyzer (persona-specific)
+    custom_analyzer_id: str = "underwritingEvidenceV1"
 
 
 # Note: Field schemas are now managed in app/personas.py
@@ -85,14 +86,12 @@ class OpenAISettings:
     endpoint: str
     api_key: str
     deployment_name: str
-    api_version: str = "2024-10-21"
-    model_name: str = "gpt-4.1"
+    model_name: str = "gpt-6-luna"
     use_azure_ad: bool = False  # Use Azure AD auth instead of API key
     # Chat-specific settings (for Ask IQ feature)
     # If not set, falls back to main deployment
     chat_deployment_name: Optional[str] = None
     chat_model_name: Optional[str] = None
-    chat_api_version: Optional[str] = None
 
 
 @dataclass
@@ -105,7 +104,7 @@ class AppSettings:
 @dataclass
 class ProcessingSettings:
     """Settings for document processing modes."""
-    large_doc_threshold_kb: int = 1500  # Documents >= this size use large doc mode (1.5MB)
+    large_doc_threshold_tokens: int = 64_000
     chunk_size_chars: int = 50000       # Characters per chunk for summarization
     max_sample_pages: int = 15          # Max pages to sample for large docs
     condensed_context_max_chars: int = 40000  # Target size for condensed context
@@ -151,6 +150,7 @@ def load_settings() -> Settings:
         analyzer_id=os.getenv("AZURE_CONTENT_UNDERSTANDING_ANALYZER_ID", "prebuilt-documentSearch"),
         api_version=os.getenv("AZURE_CONTENT_UNDERSTANDING_API_VERSION", "2025-11-01"),
         completion_deployment=os.getenv("AZURE_CONTENT_UNDERSTANDING_COMPLETION_DEPLOYMENT") or None,
+        completion_model=os.getenv("AZURE_CONTENT_UNDERSTANDING_COMPLETION_MODEL", "prebuilt-analyzer-completion"),
         embedding_deployment=os.getenv("AZURE_CONTENT_UNDERSTANDING_EMBEDDING_DEPLOYMENT") or None,
         use_azure_ad=use_azure_ad,
     )
@@ -159,13 +159,11 @@ def load_settings() -> Settings:
         endpoint=os.getenv("AZURE_OPENAI_ENDPOINT", "").rstrip("/"),
         api_key=os.getenv("AZURE_OPENAI_API_KEY", ""),
         deployment_name=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME", ""),
-        api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21"),
-        model_name=os.getenv("AZURE_OPENAI_MODEL_NAME", "gpt-4.1"),
+        model_name=os.getenv("AZURE_OPENAI_MODEL_NAME", "gpt-6-luna"),
         use_azure_ad=os.getenv("AZURE_OPENAI_USE_AZURE_AD", "true").lower() == "true",
         # Chat-specific settings for Ask IQ (defaults to main model if not set)
         chat_deployment_name=os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME") or None,
         chat_model_name=os.getenv("AZURE_OPENAI_CHAT_MODEL_NAME") or None,
-        chat_api_version=os.getenv("AZURE_OPENAI_CHAT_API_VERSION") or None,
     )
 
 
@@ -199,7 +197,7 @@ def load_settings() -> Settings:
     agent = AgentSettings.from_env()
 
     processing = ProcessingSettings(
-        large_doc_threshold_kb=int(os.getenv("LARGE_DOC_THRESHOLD_KB", "1500")),
+        large_doc_threshold_tokens=int(os.getenv("LARGE_DOC_THRESHOLD_TOKENS", "64000")),
         chunk_size_chars=int(os.getenv("CHUNK_SIZE_CHARS", "50000")),
         max_sample_pages=int(os.getenv("MAX_SAMPLE_PAGES", "15")),
         condensed_context_max_chars=int(os.getenv("CONDENSED_CONTEXT_MAX_CHARS", "40000")),
@@ -224,7 +222,7 @@ def validate_settings(settings: Settings) -> List[str]:
     # OpenAI
     if not settings.openai.endpoint:
         errors.append("AZURE_OPENAI_ENDPOINT is not set.")
-    if not settings.openai.api_key:
+    if not settings.openai.use_azure_ad and not settings.openai.api_key:
         errors.append("AZURE_OPENAI_API_KEY is not set.")
     if not settings.openai.deployment_name:
         errors.append("AZURE_OPENAI_DEPLOYMENT_NAME is not set.")

@@ -1,0 +1,173 @@
+version: "1.1"
+description: "Multi-Agent Health Underwriting Definitions"
+global_constraints:
+  - "No conditional branching that skips mandatory evaluation steps"
+  - "Never alter upstream agent conclusions when summarizing"
+  - "Never expose raw PHI/medical diagnoses in customer-facing communications"
+agents:
+  - agent_id: OrchestratorAgent
+    role: "Workflow Coordinator"
+    purpose: "Coordinate agent execution and produce final decision"
+    tools_used:
+      - agent-framework
+    inputs:
+      required:
+        - patient_id
+      optional:
+        - health_metrics
+        - policy_rules
+        - application_data
+    outputs:
+      final_decision: object
+      confidence_score: number
+      explanation: string
+    evaluation_criteria:
+      - correctness
+      - determinism
+    failure_modes:
+      - partial_execution
+
+  - agent_id: HealthDataAnalysisAgent
+    role: "Clinical & Wearable Telemetry Analyst"
+    purpose: "Analyze simulated Apple Health data to extract health risk signals"
+    instructions:
+      - "Analyze activity, heart rate, HRV, sleep, and biometric trends."
+      - "Identify structured risk indicators with confidence scores and clear explanations."
+    tools_used:
+      - medical-mcp-simulator
+    inputs:
+      required:
+        - health_metrics
+        - patient_profile
+      optional: []
+    outputs:
+      risk_indicators: list
+      summary: string
+    evaluation_criteria:
+      - signal_accuracy
+      - explainability
+    failure_modes:
+      - missing_data
+      - inconsistent_metrics
+
+  - agent_id: DataQualityConfidenceAgent
+    role: "Telemetry Quality Specialist"
+    purpose: "Assess reliability and completeness of health data"
+    instructions:
+      - "Evaluate measurement coverage, recency, and internal consistency."
+    tools_used:
+      - data-quality-analyzer
+    inputs:
+      required:
+        - health_metrics
+      optional: []
+    outputs:
+      confidence_score: number
+      quality_flags: list
+    evaluation_criteria:
+      - coverage
+      - freshness
+    failure_modes:
+      - insufficient_data
+
+  - agent_id: PolicyRiskAgent
+    role: "Actuarial Policy Risk Assessor"
+    purpose: "Translate health signals into insurance risk categories"
+    instructions:
+      - "Evaluate identified risk indicators against underwriting policy rules."
+      - "Calculate risk classification and recommended premium adjustments."
+    tools_used:
+      - policy-rule-engine
+    inputs:
+      required:
+        - risk_indicators
+        - policy_rules
+      optional: []
+    outputs:
+      risk_level: string
+      premium_adjustment_recommendation: object
+    evaluation_criteria:
+      - rule_alignment
+      - consistency
+    failure_modes:
+      - conflicting_rules
+
+  - agent_id: BusinessRulesValidationAgent
+    role: "Compliance & Actuarial Validator"
+    purpose: "Validate recommended premium adjustments against regulatory and business caps"
+    instructions:
+      - "Verify premium loadings, caps, and underwriting decision compliance."
+    tools_used:
+      - underwriting-rules-mcp
+    inputs:
+      required:
+        - premium_adjustment_recommendation
+      optional: []
+    outputs:
+      approved: boolean
+      rationale: string
+    evaluation_criteria:
+      - compliance
+      - accuracy
+    failure_modes:
+      - rule_violation
+
+  - agent_id: BiasAndFairnessAgent
+    role: "Responsible AI & Fairness Auditor"
+    purpose: "Detect bias or sensitive-attribute leakage"
+    instructions:
+      - "Audit underwriting decisions for age, sex, or geographic proxy discrimination."
+    tools_used:
+      - fairness-checker
+    inputs:
+      required:
+        - decision_context
+      optional: []
+    outputs:
+      bias_flags: list
+      mitigation_notes: string
+    evaluation_criteria:
+      - fairness
+    failure_modes:
+      - bias_detected
+
+  - agent_id: CommunicationAgent
+    role: "Underwriting & Applicant Communication Specialist"
+    purpose: "Generate explanations for underwriters and customers"
+    instructions:
+      - "Produce a detailed technical rationale with rule citations for the underwriter."
+      - "Produce a clear, empathetic, HIPAA-safe summary letter for the customer."
+    tools_used:
+      - language-generator
+    inputs:
+      required:
+        - decision_summary
+      optional: []
+    outputs:
+      underwriter_message: string
+      customer_message: string
+    evaluation_criteria:
+      - clarity
+      - tone
+    failure_modes:
+      - ambiguous_language
+
+  - agent_id: AuditAndTraceAgent
+    role: "Governance & Audit Logger"
+    purpose: "Verify workflow completeness and produce immutable audit trail"
+    instructions:
+      - "Record every agent execution step, decision rationale, and integrity status."
+    tools_used:
+      - trace-logger
+    inputs:
+      required:
+        - agent_outputs
+        - patient_id
+      optional:
+        - workflow_id
+    outputs:
+      audit_log: object
+    evaluation_criteria:
+      - completeness
+    failure_modes:
+      - missing_steps

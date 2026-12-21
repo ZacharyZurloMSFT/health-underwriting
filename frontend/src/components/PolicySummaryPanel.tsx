@@ -92,7 +92,39 @@ export default function PolicySummaryPanel({
   const [error, setError] = useState<string | null>(null);
   const [agentProgress, setAgentProgress] = useState<AgentProgressEvent[]>([]);
   const [showAgentInsights, setShowAgentInsights] = useState(false);
+  const [disposition, setDisposition] = useState('request_information');
+  const [rationale, setRationale] = useState('');
+  const [recordingReview, setRecordingReview] = useState(false);
+  const [reviewMessage, setReviewMessage] = useState('');
   const eventSourceRef = useRef<EventSource | null>(null);
+
+  async function recordReview() {
+    if (!application.draft_fingerprint || !rationale.trim()) return;
+    setRecordingReview(true);
+    setReviewMessage('');
+    try {
+      const response = await fetch(`/api/applications/${encodeURIComponent(application.id)}/review`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          draft_id: application.draft_fingerprint,
+          disposition,
+          rationale,
+        }),
+      });
+      if (!response.ok) {
+        const body = await response.json();
+        throw new Error(body.detail || 'Unable to record the review');
+      }
+      setReviewMessage('Review recorded. No customer communication was sent.');
+      setRationale('');
+      onRiskAnalysisComplete?.();
+    } catch (e) {
+      setReviewMessage(e instanceof Error ? e.message : 'Unable to record the review');
+    } finally {
+      setRecordingReview(false);
+    }
+  }
 
   const riskAnalysis = application.risk_analysis?.parsed;
   const hasRiskAnalysis = !!riskAnalysis;
@@ -128,7 +160,7 @@ export default function PolicySummaryPanel({
 
     // Use the streaming endpoint with SSE for real-time progress
     // Connect directly to backend (port 8000) to avoid Next.js proxy buffering SSE events
-    const url = `http://localhost:8000/api/applications/${application.id}/risk-analysis-stream`;
+    const url = `/api/applications/${application.id}/risk-analysis-stream`;
     
     console.log('[SSE] Connecting to:', url);
     const eventSource = new EventSource(url);
@@ -299,8 +331,8 @@ export default function PolicySummaryPanel({
     );
     
     // Check both 'output' and 'actual_outputs' since the API may use either
-    const recordOutput = ahRecord?.output || ahRecord?.actual_outputs;
-    if (!recordOutput?.sub_scores) return [];
+    const recordOutput = ahRecord?.actual_outputs;
+    if (!Array.isArray(recordOutput?.sub_scores)) return [];
     return recordOutput.sub_scores;
   })();
 
@@ -321,7 +353,7 @@ export default function PolicySummaryPanel({
                 </h2>
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-600 border border-indigo-100">
                   <Sparkles className="w-3 h-3" />
-                  AI Analysis
+                  Draft for human review
                 </span>
               </div>
               <div className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium ${riskInfo.bgColor} ${riskInfo.textColor} border ${riskInfo.borderColor}`}>
@@ -340,6 +372,31 @@ export default function PolicySummaryPanel({
           </div>
         </div>
       </div>
+
+      {application.draft_fingerprint && !isRunningAnalysis && (
+        <section className="space-y-3 border-b border-slate-200 px-6 py-4">
+          <h3 className="text-sm font-semibold text-slate-900">Record a reviewer disposition</h3>
+          <p className="text-xs text-slate-600">This records your review. It does not issue coverage or send a message.</p>
+          <label className="block text-sm">
+            Disposition
+            <select className="ml-2 rounded border p-1" value={disposition} onChange={e => setDisposition(e.target.value)}>
+              <option value="request_information">Request more information</option>
+              <option value="approve_draft">Approve draft</option>
+              <option value="decline_draft">Decline draft</option>
+            </select>
+          </label>
+          <label className="block text-sm">
+            Rationale
+            <textarea className="mt-1 block w-full rounded border p-2" rows={2} maxLength={1000}
+              value={rationale} onChange={e => setRationale(e.target.value)} />
+          </label>
+          <button type="button" onClick={recordReview} disabled={recordingReview || !rationale.trim()}
+            className="rounded bg-slate-900 px-3 py-2 text-sm text-white disabled:opacity-50">
+            {recordingReview ? 'Recording…' : 'Record review'}
+          </button>
+          {reviewMessage && <p role="status" className="text-sm text-slate-700">{reviewMessage}</p>}
+        </section>
+      )}
 
       {/* Show streaming progress when re-running analysis */}
       {isRunningAnalysis ? (

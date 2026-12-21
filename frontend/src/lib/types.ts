@@ -96,7 +96,7 @@ export interface LLMOutputs {
   is_apple_health?: boolean;
   workflow_type?: 'apple_health' | 'admin' | 'end_user';
   source?: 'end_user' | 'admin' | string;
-  [key: string]: Record<string, SubsectionOutput | undefined> | boolean | string | undefined;
+  [key: string]: unknown;
 }
 
 // Risk Analysis types (separate from standard LLM outputs)
@@ -164,6 +164,16 @@ export interface ApplicationMetadata {
   confidence_summary?: ConfidenceSummary;
   analyzer_id_used?: string;
   risk_analysis?: RiskAnalysis;
+  draft_fingerprint?: string | null;
+  review_history?: {
+    draft_id: string;
+    disposition: string;
+    rationale: string;
+    reviewed_at: string;
+  }[];
+  agent_execution?: {
+    orchestrator_output?: import('./agentTypes').OrchestratorOutput;
+  };
   // Background processing status
   processing_status?: 'extracting' | 'analyzing' | 'error' | null;
   processing_error?: string | null;

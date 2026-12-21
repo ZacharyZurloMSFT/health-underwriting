@@ -392,13 +392,7 @@ class CategoryInference:
             return self.infer_from_keywords(query)
         
         try:
-            from openai import AzureOpenAI
-            
-            client = AzureOpenAI(
-                api_key=self.openai_settings.api_key,
-                api_version=self.openai_settings.api_version,
-                azure_endpoint=self.openai_settings.endpoint,
-            )
+            from app.openai_client import chat_completion
             
             # Available categories from our policies
             available_categories = list(CATEGORY_KEYWORDS.keys())
@@ -418,18 +412,27 @@ Respond with a JSON object:
 
 Only include categories that are clearly relevant. Respond with valid JSON only."""
 
-            response = client.chat.completions.create(
-                model=self.openai_settings.deployment_name,
-                messages=[
+            response = chat_completion(
+                self.openai_settings,
+                [
                     {"role": "system", "content": "You are an insurance underwriting assistant. Analyze queries to identify relevant policy categories."},
                     {"role": "user", "content": prompt},
                 ],
-                temperature=0.1,
-                max_tokens=200,
+                max_tokens=600,
+                json_schema={
+                    "type": "object",
+                    "properties": {
+                        "categories": {"type": "array", "items": {"type": "string", "enum": available_categories}},
+                        "risk_level_hint": {"enum": ["Low", "Moderate", "High", None], "type": ["string", "null"]},
+                        "confidence": {"type": "number"},
+                    },
+                    "required": ["categories", "risk_level_hint", "confidence"],
+                    "additionalProperties": False,
+                },
             )
             
             import json
-            result_text = response.choices[0].message.content or "{}"
+            result_text = response["content"]
             
             # Clean up response - remove markdown code blocks if present
             result_text = result_text.strip()

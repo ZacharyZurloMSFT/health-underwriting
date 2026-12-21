@@ -515,11 +515,11 @@ def run_underwriting_prompts(
         raise ValueError("ApplicationMarkdown is empty; run Content Understanding first.")
 
     # ── Large Document Detection & Condensed Context ──────────────────────
-    # Auto-detect processing mode based on document size
+    # Reserve the rest of the model context for instructions, evidence and output.
     if settings.processing.auto_detect_mode:
         processing_mode = detect_processing_mode(
             app_md.document_markdown,
-            settings.processing.large_doc_threshold_kb,
+            settings.processing.large_doc_threshold_tokens,
         )
     else:
         processing_mode = "standard"

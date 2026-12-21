@@ -1,5 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  output: 'standalone',
   // Extend timeout for API proxy (default is 30s, increase to 120s for LLM calls)
   httpAgentOptions: {
     keepAlive: true,
@@ -15,7 +16,7 @@ const nextConfig = {
     return [
       {
         source: '/api/:path*',
-        destination: 'http://localhost:8000/api/:path*',
+        destination: `${process.env.API_URL || 'http://127.0.0.1:8000'}/api/:path*`,
       },
     ];
   },

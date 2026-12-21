@@ -51,7 +51,7 @@ const PolicyDetailModal: React.FC<PolicyDetailModalProps> = ({ policyId, onClose
       try {
         setLoading(true);
         setError(null);
-        const backendUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+        const backendUrl = '';
         const response = await fetch(`${backendUrl}/api/policies/${policyId}?persona=${persona}`);
         
         if (!response.ok) {

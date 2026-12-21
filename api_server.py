@@ -6,16 +6,17 @@ This provides REST API endpoints for the Next.js frontend.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
 import requests
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import load_settings, validate_settings
 from app.database.settings import DatabaseSettings
@@ -41,6 +42,9 @@ from app.content_understanding_client import (
 from app.config import UNDERWRITING_FIELD_SCHEMA
 from app.personas import list_personas, get_persona_config, get_field_schema
 from app.utils import setup_logging
+from app.access import install_access_control
+from app.jobs import enqueue, namespace as jobs_namespace, new_job
+from app.rag.foundry_iq import PolicyRetrievalError, endpoint as iq_endpoint, retrieve_policies
 
 import time
 
@@ -61,26 +65,13 @@ app = FastAPI(
     version="0.3.0",
 )
 
-# Configure CORS for frontend access
-# In production, replace with your actual frontend domain(s)
-allowed_origins = [
-    "http://localhost:3000",  # Next.js dev server
-    "http://127.0.0.1:3000",
-]
-
-# Add Azure frontend URL from environment variable if configured
 import os
-azure_frontend_url = os.getenv("FRONTEND_URL")
-if azure_frontend_url:
-    allowed_origins.append(azure_frontend_url)
+install_access_control(app)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@app.get("/healthz", include_in_schema=False)
+async def liveness():
+    return {"status": "ok"}
 
 # Include modular routers (lazy loading to avoid circular imports)
 try:
@@ -139,37 +130,6 @@ async def startup_event():
         except Exception as e:
             logger.error("Failed to initialize database pool: %s", e)
             raise
-    
-    # Check and deploy agents to Azure AI Foundry (if enabled)
-    if settings.agent.enabled:
-        try:
-            from app.agents.foundry_service import ensure_agents_deployed, get_foundry_service
-            
-            service = get_foundry_service()
-            if service.is_foundry_enabled():
-                logger.info("Checking Azure AI Foundry agent deployments...")
-                status = await ensure_agents_deployed()
-                
-                deployed_count = sum(1 for s in status.values() if s.deployed)
-                total_count = len(status)
-                
-                if deployed_count == total_count:
-                    logger.info(f"All {deployed_count} Foundry agents deployed. PolicyRiskAgent runs via Azure OpenAI directly.")
-                else:
-                    logger.warning(
-                        f"Agent deployment: {deployed_count}/{total_count} agents deployed. "
-                        "Some agents may need manual deployment or Foundry may not be configured."
-                    )
-                    for agent_id, agent_status in status.items():
-                        if not agent_status.deployed:
-                            logger.warning(f"  - {agent_id}: {agent_status.error or 'Not deployed'}")
-            else:
-                logger.info(
-                    "Azure AI Foundry not configured (AZURE_AI_PROJECT_ENDPOINT not set). "
-                    "Agents will run locally with deterministic rules."
-                )
-        except Exception as e:
-            logger.warning(f"Agent deployment check failed: {e}. Continuing with local agent execution.")
     
     # Initialize Cosmos DB for agent observability (if configured)
     if settings.agent.enabled:
@@ -240,6 +200,13 @@ class Conversation(BaseModel):
     messages: List[ChatMessage]
 
 
+def draft_fingerprint(app_md: ApplicationMetadata) -> str | None:
+    if not app_md.risk_analysis:
+        return None
+    payload = json.dumps(app_md.risk_analysis, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def application_to_dict(app_md: ApplicationMetadata) -> dict:
     """Convert ApplicationMetadata to JSON-serializable dict."""
     return {
@@ -260,6 +227,8 @@ def application_to_dict(app_md: ApplicationMetadata) -> dict:
         "confidence_summary": app_md.confidence_summary,
         "analyzer_id_used": app_md.analyzer_id_used,
         "risk_analysis": app_md.risk_analysis,
+        "draft_fingerprint": draft_fingerprint(app_md),
+        "review_history": app_md.review_history,
         "agent_execution": app_md.agent_execution,  # Multi-agent workflow output for Agent Insights
         "processing_status": app_md.processing_status,
         "processing_error": app_md.processing_error,
@@ -435,6 +404,21 @@ PERSONA_CHAT_CONFIG = {
 }
 
 
+async def pilot_policy_context(persona: str) -> str:
+    """Use only generic policy intents rather than forwarding case or chat data to Search."""
+    topic = {
+        "underwriting": "required fields missing evidence clarification and underwriting reviewer approval",
+        "life_health_claims": "missing evidence and human review before customer communication",
+        "automotive_claims": "missing evidence and human review before customer communication",
+    }.get(persona, "missing evidence human reviewer approval")
+    try:
+        evidence = await retrieve_policies(topic)
+    except (ValueError, PolicyRetrievalError) as exc:
+        logger.warning("Foundry IQ policy retrieval failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Foundry IQ policy evidence is unavailable") from None
+    return evidence.context or "No cited policy evidence is available. Defer the policy question to a reviewer."
+
+
 def get_chat_system_prompt(
     persona: str,
     policies_context: str,
@@ -607,7 +591,7 @@ def invalidate_app_list_cache(persona: Optional[str] = None) -> None:
 
 
 @app.get("/api/applications", response_model=List[ApplicationListItem])
-async def get_applications(persona: Optional[str] = None):
+async def get_applications(request: Request, persona: Optional[str] = None):
     """List all applications, optionally filtered by persona.
     
     Returns immediately with cached data when available. If cache is cold
@@ -657,7 +641,7 @@ async def get_applications(persona: Optional[str] = None):
                 summary_title=a.get("summary_title"),
                 processing_status=a.get("processing_status"),
             )
-            for a in apps
+            for a in apps if request.state.user.owns(a.get("owner_object_id"))
         ]
     except Exception as e:
         logger.error("Failed to list applications: %s", e, exc_info=True)
@@ -756,6 +740,7 @@ async def get_application_file(app_id: str, filename: str):
 
 @app.post("/api/applications")
 async def create_application(
+    request: Request,
     files: List[UploadFile] = File(...),
     external_reference: Optional[str] = Form(None),
     persona: Optional[str] = Form(None),
@@ -770,9 +755,18 @@ async def create_application(
 
         # Read file contents asynchronously before passing to sync storage function
         file_data = []
+        if len(files) > 10:
+            raise HTTPException(status_code=413, detail="At most 10 documents per application")
+        bytes_remaining = 50 * 1024 * 1024
         for f in files:
-            content = await f.read()
-            file_data.append({"name": f.filename, "content": content})
+            filename = (f.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+            if not filename or filename in {".", ".."}:
+                raise HTTPException(status_code=400, detail="A file is missing a valid name")
+            content = await f.read(bytes_remaining + 1)
+            if len(content) > bytes_remaining:
+                raise HTTPException(status_code=413, detail="Application uploads are limited to 50 MiB")
+            bytes_remaining -= len(content)
+            file_data.append({"name": filename, "content": content})
 
         # Save uploaded files
         stored_files = save_uploaded_files(
@@ -789,6 +783,7 @@ async def create_application(
             stored_files,
             external_reference=external_reference,
             persona=persona or "underwriting",  # Default to underwriting for backward compat
+            owner_object_id=request.state.user.object_id,
         )
 
         logger.info("Created application %s with %d files for persona %s", app_id, len(files), persona)
@@ -800,6 +795,25 @@ async def create_application(
     except Exception as e:
         logger.error("Failed to create application: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+async def start_document_job(settings, case, action, sections=None):
+    if case.processing_status in {"extracting", "analyzing"}:
+        raise HTTPException(status_code=409, detail="This case already has a document job")
+    job = new_job(case.id, action, sections)
+    case.processing_status = "analyzing" if action == "analyze" else "extracting"
+    case.processing_error = None
+    case.processing_job_id = job.id
+    await asyncio.to_thread(save_application_metadata, settings.app.storage_root, case)
+    try:
+        await enqueue(job)
+    except Exception as exc:
+        logger.warning("Document job submission failed: %s", type(exc).__name__)
+        case.processing_status = "error"
+        case.processing_error = "Document queue unavailable"
+        await asyncio.to_thread(save_application_metadata, settings.app.storage_root, case)
+        raise HTTPException(status_code=503, detail="Document queue unavailable") from None
+    return {**application_to_dict(case), "job_id": job.id}
 
 
 @app.post("/api/applications/{app_id}/extract")
@@ -817,6 +831,8 @@ async def extract_content(app_id: str, background: bool = False):
         if not app_md:
             raise HTTPException(status_code=404, detail="Application not found")
 
+        if jobs_namespace():
+            return await start_document_job(settings, app_md, "extract")
         if background:
             # Check if already processing
             if app_md.processing_status in ("extracting", "analyzing"):
@@ -879,6 +895,9 @@ async def analyze_application(app_id: str, request: AnalyzeRequest = None, backg
             )
 
         sections_to_run = request.sections if request else None
+
+        if jobs_namespace():
+            return await start_document_job(settings, app_md, "analyze", sections_to_run)
 
         if background:
             # Check if already processing
@@ -943,6 +962,9 @@ async def process_application(app_id: str):
         if not app_md:
             raise HTTPException(status_code=404, detail="Application not found")
 
+        if jobs_namespace():
+            return await start_document_job(settings, app_md, "process")
+
         # Check if already processing
         if app_md.processing_status in ("extracting", "analyzing"):
             # Check if the task is actually running in THIS process
@@ -980,6 +1002,37 @@ async def process_application(app_id: str):
     except Exception as e:
         logger.error("Failed to start processing for %s: %s", app_id, e, exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class RecordReviewRequest(BaseModel):
+    draft_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    disposition: Literal["approve_draft", "request_information", "decline_draft"]
+    rationale: str = Field(min_length=1, max_length=1000)
+
+
+@app.post("/api/applications/{app_id}/review")
+async def record_review(app_id: str, review: RecordReviewRequest, request: Request):
+    root = load_settings().app.storage_root
+    case = await asyncio.to_thread(load_application, root, app_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if review.draft_id != draft_fingerprint(case):
+        raise HTTPException(status_code=409, detail="The draft changed. Refresh before reviewing.")
+    if len(case.review_history) >= 50:
+        raise HTTPException(status_code=409, detail="The pilot review history limit has been reached")
+    rationale = review.rationale.strip()
+    if not rationale:
+        raise HTTPException(status_code=422, detail="A reviewer rationale is required")
+    event = {
+        "draft_id": review.draft_id,
+        "disposition": review.disposition,
+        "rationale": rationale,
+        "reviewed_at": datetime.now(timezone.utc).isoformat(),
+        "reviewer_id": request.state.user.object_id,
+    }
+    case.review_history.append(event)
+    await asyncio.to_thread(save_application_metadata, root, case)
+    return event
 
 
 @app.post("/api/applications/{app_id}/risk-analysis")
@@ -2234,7 +2287,9 @@ async def chat_with_application(app_id: str, request: ChatRequest):
         # Get persona-aware fallback context
         fallback_context = format_policies_for_persona(settings.app.prompts_root, persona)
         
-        if settings.rag.enabled:
+        if iq_endpoint():
+            policies_context = await pilot_policy_context(persona)
+        elif settings.rag.enabled:
             try:
                 from app.rag.service import get_rag_service
                 
@@ -2322,8 +2377,7 @@ async def chat_with_application(app_id: str, request: ChatRequest):
         # Use chat-specific deployment if configured, otherwise fall back to main model
         chat_deployment = settings.openai.chat_deployment_name or settings.openai.deployment_name
         chat_model = settings.openai.chat_model_name or settings.openai.model_name
-        chat_api_version = settings.openai.chat_api_version or settings.openai.api_version
-        logger.info("Chat: Using deployment=%s, model=%s, api_version=%s", chat_deployment, chat_model, chat_api_version)
+        logger.info("Chat: Using deployment=%s, model=%s", chat_deployment, chat_model)
         
         # Call OpenAI in a thread pool to avoid blocking the event loop
         loop = asyncio.get_event_loop()
@@ -2336,7 +2390,6 @@ async def chat_with_application(app_id: str, request: ChatRequest):
                     max_tokens=2000,
                     deployment_override=chat_deployment,
                     model_override=chat_model,
-                    api_version_override=chat_api_version
                 )
             )
         
@@ -2643,7 +2696,9 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
         # Get persona-aware fallback context
         fallback_context = format_policies_for_persona(settings.app.prompts_root, persona)
         
-        if settings.rag.enabled:
+        if iq_endpoint():
+            policies_context = await pilot_policy_context(persona)
+        elif settings.rag.enabled:
             try:
                 from app.rag.service import get_rag_service
                 
@@ -2721,7 +2776,6 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
         # Use chat-specific deployment
         chat_deployment = settings.openai.chat_deployment_name or settings.openai.deployment_name
         chat_model = settings.openai.chat_model_name or settings.openai.model_name
-        chat_api_version = settings.openai.chat_api_version or settings.openai.api_version
         
         # Call OpenAI
         loop = asyncio.get_event_loop()
@@ -2734,7 +2788,6 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
                     max_tokens=2000,
                     deployment_override=chat_deployment,
                     model_override=chat_model,
-                    api_version_override=chat_api_version
                 )
             )
         
@@ -3182,93 +3235,14 @@ async def list_demo_patients():
 
 @app.get("/api/agents/status")
 async def get_agent_deployment_status():
-    """
-    Get the deployment status of all underwriting agents in Azure AI Foundry.
-    
-    Returns:
-        - foundry_enabled: Whether Azure AI Foundry is configured
-        - agents: List of agent deployment statuses
-    """
-    try:
-        from app.agents.foundry_service import get_foundry_service
-        
-        service = get_foundry_service()
-        
-        if not service.is_foundry_enabled():
-            return {
-                "foundry_enabled": False,
-                "message": "Azure AI Foundry not configured. Agents run locally with deterministic rules.",
-                "agents": [],
-            }
-        
-        status = await service.check_agents_deployed()
-        
-        return {
-            "foundry_enabled": True,
-            "agents": [
-                {
-                    "agent_id": s.agent_id,
-                    "deployed": s.deployed,
-                    "foundry_id": s.foundry_id,
-                    "error": s.error,
-                }
-                for s in status.values()
-            ]
-        }
-    except Exception as e:
-        logger.error(f"Failed to check agent status: {e}", exc_info=True)
-        return {
-            "foundry_enabled": False,
-            "error": str(e),
-            "agents": [],
-        }
+    from app.agents.foundry_invoker import get_foundry_invoker
 
-
-@app.post("/api/agents/deploy")
-async def deploy_agents():
-    """
-    Deploy all underwriting agents to Azure AI Foundry.
-    
-    This will:
-    1. Check which agents are already deployed
-    2. Deploy any missing agents
-    3. Return the deployment status
-    """
-    try:
-        from app.agents.foundry_service import ensure_agents_deployed, get_foundry_service
-        
-        service = get_foundry_service()
-        
-        if not service.is_foundry_enabled():
-            raise HTTPException(
-                status_code=400, 
-                detail="Azure AI Foundry not configured. Set AZURE_AI_PROJECT_ENDPOINT in environment."
-            )
-        
-        status = await ensure_agents_deployed()
-        
-        deployed_count = sum(1 for s in status.values() if s.deployed)
-        total_count = len(status)
-        
-        return {
-            "success": deployed_count == total_count,
-            "deployed_count": deployed_count,
-            "total_count": total_count,
-            "agents": [
-                {
-                    "agent_id": s.agent_id,
-                    "deployed": s.deployed,
-                    "foundry_id": s.foundry_id,
-                    "error": s.error,
-                }
-                for s in status.values()
-            ]
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Agent deployment failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Agent deployment failed: {str(e)}")
+    invoker = get_foundry_invoker()
+    return {
+        "foundry_enabled": bool(invoker.project_endpoint),
+        "agents": [{"agent_id": name, "configured": bool(invoker.project_endpoint)}
+                   for name in invoker.hosted_agent_names],
+    }
 
 
 # =============================================================================

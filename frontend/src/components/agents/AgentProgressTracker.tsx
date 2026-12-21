@@ -331,6 +331,9 @@ export default function AgentProgressTracker({
  * Mini version for inline display
  */
 export function AgentProgressMini({ progress }: { progress: AgentProgressEvent[] }) {
+  const agentDefinitions = progress.some(event => event.agent_id === 'AppleHealthRiskAgent')
+    ? APPLE_HEALTH_AGENT_DEFINITIONS
+    : ADMIN_AGENT_DEFINITIONS;
   const getAgentStatus = (agentId: string) => {
     const events = progress.filter(p => p.agent_id === agentId);
     return events.length > 0 ? events[events.length - 1]?.status || 'pending' : 'pending';
@@ -342,7 +345,7 @@ export function AgentProgressMini({ progress }: { progress: AgentProgressEvent[]
 
   return (
     <div className="flex items-center gap-1">
-      {AGENT_DEFINITIONS.map((agent, index) => {
+      {agentDefinitions.map((agent) => {
         const status = getAgentStatus(agent.id);
         const isActive = isActiveStatus(status);
         

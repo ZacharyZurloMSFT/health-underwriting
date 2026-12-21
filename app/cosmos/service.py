@@ -110,53 +110,13 @@ class CosmosAgentRunsService:
                 credential=credential
             )
             
-            # Create database if not exists
-            database = self.client.create_database_if_not_exists(
-                id=self.settings.database_name
-            )
+            # The deployment owns database and container lifecycle.
+            database = self.client.get_database_client(self.settings.database_name)
             logger.info(f"✅ Connected to Cosmos DB database: {self.settings.database_name}")
             
-            # Create all containers
-            # Using serverless mode (no throughput specified) for cost efficiency
-            if self.settings.use_serverless:
-                # Agent runs container (partition: /application_id)
-                self._agent_runs_container = database.create_container_if_not_exists(
-                    id=self.settings.agent_runs_container,
-                    partition_key=PartitionKey(path=self.settings.agent_runs_partition_key)
-                )
-                logger.info(f"✅ Container ready: {self.settings.agent_runs_container} (partition: {self.settings.agent_runs_partition_key})")
-                
-                # Token tracking container (partition: /execution_id)
-                self._token_tracking_container = database.create_container_if_not_exists(
-                    id=self.settings.token_tracking_container,
-                    partition_key=PartitionKey(path=self.settings.token_tracking_partition_key)
-                )
-                logger.info(f"✅ Container ready: {self.settings.token_tracking_container} (partition: {self.settings.token_tracking_partition_key})")
-                
-                # Evaluations container (partition: /evaluation_id)
-                self._evaluations_container = database.create_container_if_not_exists(
-                    id=self.settings.evaluations_container,
-                    partition_key=PartitionKey(path=self.settings.evaluations_partition_key)
-                )
-                logger.info(f"✅ Container ready: {self.settings.evaluations_container} (partition: {self.settings.evaluations_partition_key})")
-            else:
-                # With provisioned throughput
-                self._agent_runs_container = database.create_container_if_not_exists(
-                    id=self.settings.agent_runs_container,
-                    partition_key=PartitionKey(path=self.settings.agent_runs_partition_key),
-                    offer_throughput=self.settings.provisioned_throughput
-                )
-                self._token_tracking_container = database.create_container_if_not_exists(
-                    id=self.settings.token_tracking_container,
-                    partition_key=PartitionKey(path=self.settings.token_tracking_partition_key),
-                    offer_throughput=self.settings.provisioned_throughput
-                )
-                self._evaluations_container = database.create_container_if_not_exists(
-                    id=self.settings.evaluations_container,
-                    partition_key=PartitionKey(path=self.settings.evaluations_partition_key),
-                    offer_throughput=self.settings.provisioned_throughput
-                )
-                logger.info(f"✅ All containers ready with {self.settings.provisioned_throughput} RU/s throughput")
+            self._agent_runs_container = database.get_container_client(self.settings.agent_runs_container)
+            self._token_tracking_container = database.get_container_client(self.settings.token_tracking_container)
+            self._evaluations_container = database.get_container_client(self.settings.evaluations_container)
             
             self._initialized = True
             return True
