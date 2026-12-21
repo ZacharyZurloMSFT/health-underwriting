@@ -25,7 +25,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 from pydantic import Field
 
-from data.mock.schemas import (
+from .schemas import (
     PolicyRuleSet,
     PremiumAdjustment,
     RiskIndicator,

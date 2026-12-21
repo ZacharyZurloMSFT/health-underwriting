@@ -12,6 +12,10 @@ interface RAGCitation {
   policy_name: string;
   chunk_type: string;
   criteria_id?: string;
+  source?: 'foundry_iq';
+  document_name?: string;
+  version?: string;
+  excerpt?: string;
 }
 
 // RAG metadata from API response
@@ -136,7 +140,15 @@ function PolicyCitations({
       
       {isExpanded && (
         <div className="mt-2 space-y-1">
-          {uniquePolicies.map((citation, idx) => (
+          {uniquePolicies.map((citation, idx) => citation.source === 'foundry_iq' ? (
+            <details key={`${citation.policy_id}-${citation.version}`} className="rounded border bg-slate-50 p-2 text-xs">
+              <summary className="cursor-pointer font-medium text-indigo-700">
+                {citation.policy_id} {citation.version && `v${citation.version}`} · {citation.policy_name}
+              </summary>
+              <p className="mt-2 text-slate-500">{citation.document_name}</p>
+              <p className="mt-1 whitespace-pre-wrap text-slate-700">{citation.excerpt}</p>
+            </details>
+          ) : (
             <div
               key={idx}
               className="relative"

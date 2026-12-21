@@ -382,7 +382,19 @@ only from the same-replica Next.js proxy. Assign `InsureAI.Admin` or
 `InsureAI.Reviewer` through the Entra enterprise app; do not trust these roles
 from a client-controlled header. The Service Bus worker runs separately via
 `uv run python -m app.worker`. Do not expose the workbench until Entra sign-in,
-app assignments, queue permissions, and case isolation have been verified.
+app assignments, queue permissions, and case isolation have been verified. Chat conversations and synthetic applicant
+sessions use the Cosmos `pilot_state` container in Azure. Conversations expire
+30 days after the last write and applicant sessions expire 24 hours after the
+last write.
+
+To check quality against human-reviewed synthetic cases, run
+`uv run python -m scripts.evaluate_reviewed_cases reviewed-cases.jsonl`.
+Each record needs a `case_id`, `synthetic: true`, a `reviewed_by` label, and
+`expected` and `actual` objects with `fields`, `policy_versions` (policy ID and
+version pairs), and `disposition`. The command scores evidence, versioned
+citations, and reviewer disposition separately. Use `--minimum-cases` and
+`--minimum-score` to set the release gate. Runtime format checks are not
+a substitute for this evaluation.
 
 ## Quick Start
 
@@ -468,8 +480,8 @@ cd frontend && npm run dev -- --hostname 127.0.0.1
 1. Create a resource group and deploy `infra/main.bicep`.
 2. Configure Content Understanding and Foundry IQ, then deploy Hosted Agents with `scripts/deploy_hosted_agents.ps1`.
 3. Deploy `infra/hosting.bicep` with the deployment operator's Entra object ID as `bootstrapPrincipal`. Build the two images with the Dockerfiles in `infra/`.
-4. Create a single-tenant Entra enterprise app with assignment required, the `InsureAI.Admin` and `InsureAI.Reviewer` app roles, and the Container Apps `/.auth/login/aad/callback` redirect URI. Store its client secret as `entra-client-secret` in the deployment vault. Never add it to `.env` or check it into the repo.
-5. Deploy `infra/release.bicep` with the two image tags and the Entra client ID. Verify it with `publicIngress=false` first. Enable public ingress only once Entra auth is active on the web app. The worker has no ingress.
+4. Create a single-tenant Entra enterprise app with assignment required, the `InsureAI.Admin` and `InsureAI.Reviewer` app roles, and the Container Apps `/.auth/login/aad/callback` web redirect URI. Enable **ID tokens** for the Container Apps `code id_token` hybrid login flow; leave implicit **access tokens** disabled. Store its client secret as `entra-client-secret` in the deployment vault. Never add it to `.env` or check it into the repo.
+5. Deploy `infra/release.bicep` with the two image tags and the Entra client ID. Verify it with `publicIngress=false` first. Enable public ingress only once Entra auth is active on the web app. The worker has no ingress. Use `/.auth/login/aad?post_login_redirect_uri=%2F` for an explicit browser sign-in. Verify the callback completes and the authenticated API responds; reaching the Entra login page alone is not a sign-in test.
 
 ### Production Deployment Considerations
 

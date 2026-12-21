@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import Field
 from enum import Enum
 
-from data.mock.schemas import (
+from .schemas import (
     HealthMetrics,
     PatientProfile,
     RiskLevel,

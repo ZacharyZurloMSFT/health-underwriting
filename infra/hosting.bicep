@@ -74,6 +74,12 @@ resource records 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@
   properties: { resource: { id: name, partitionKey: { paths: ['/id'], kind: 'Hash' }, defaultTtl: 2592000 } }
 }]
 
+resource pilotState 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2025-04-15' = {
+  parent: casesDb
+  name: 'pilot_state'
+  properties: { resource: { id: 'pilot_state', partitionKey: { paths: ['/bucket'], kind: 'Hash' }, defaultTtl: 2592000 } }
+}
+
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-${workload}'
   location: location

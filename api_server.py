@@ -12,10 +12,11 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
+from urllib.parse import quote
 
 import requests
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.config import load_settings, validate_settings
@@ -24,6 +25,7 @@ from app.database.pool import init_pool
 from app.storage import (
     list_applications,
     load_application,
+    load_file_content,
     new_metadata,
     save_uploaded_files,
     save_application_metadata,
@@ -43,8 +45,9 @@ from app.config import UNDERWRITING_FIELD_SCHEMA
 from app.personas import list_personas, get_persona_config, get_field_schema
 from app.utils import setup_logging
 from app.access import install_access_control
+from app.pilot_state import PilotState
 from app.jobs import enqueue, namespace as jobs_namespace, new_job
-from app.rag.foundry_iq import PolicyRetrievalError, endpoint as iq_endpoint, retrieve_policies
+from app.rag.foundry_iq import PolicyEvidence, PolicyRetrievalError, endpoint as iq_endpoint, retrieve_policies
 
 import time
 
@@ -216,7 +219,10 @@ def application_to_dict(app_md: ApplicationMetadata) -> dict:
         "status": app_md.status,
         "persona": app_md.persona,
         "files": [
-            {"filename": f.filename, "path": f.path, "url": f.url}
+            {
+                "filename": f.filename, "path": f.path,
+                "url": f"/api/applications/{quote(app_md.id, safe='')}/files/{quote(f.filename, safe='')}",
+            }
             for f in app_md.files
         ],
         "document_markdown": app_md.document_markdown,
@@ -404,7 +410,7 @@ PERSONA_CHAT_CONFIG = {
 }
 
 
-async def pilot_policy_context(persona: str) -> str:
+async def pilot_policy_context(persona: str) -> PolicyEvidence:
     """Use only generic policy intents rather than forwarding case or chat data to Search."""
     topic = {
         "underwriting": "required fields missing evidence clarification and underwriting reviewer approval",
@@ -412,11 +418,20 @@ async def pilot_policy_context(persona: str) -> str:
         "automotive_claims": "missing evidence and human review before customer communication",
     }.get(persona, "missing evidence human reviewer approval")
     try:
-        evidence = await retrieve_policies(topic)
+        return await retrieve_policies(topic)
     except (ValueError, PolicyRetrievalError) as exc:
         logger.warning("Foundry IQ policy retrieval failed: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail="Foundry IQ policy evidence is unavailable") from None
-    return evidence.context or "No cited policy evidence is available. Defer the policy question to a reviewer."
+
+
+def iq_metadata(evidence: PolicyEvidence) -> dict:
+    citations = evidence.citations()
+    return {
+        "enabled": True,
+        "source": "foundry_iq",
+        "chunks_retrieved": len(evidence.references),
+        "citations": citations,
+    }
 
 
 def get_chat_system_prompt(
@@ -685,23 +700,18 @@ async def get_application(app_id: str, exclude: Optional[str] = None):
 
 @app.get("/api/applications/{app_id}/files/{filename:path}")
 async def get_application_file(app_id: str, filename: str):
-    """Serve a file from an application's files directory."""
+    """Serve a file registered on an authorized case, including private Blob files."""
     try:
         settings = load_settings()
-        app_dir = Path(settings.app.storage_root) / "applications" / app_id / "files"
-        file_path = app_dir / filename
-        
-        # Security: ensure the file is within the application directory
-        try:
-            file_path.resolve().relative_to(app_dir.resolve())
-        except ValueError:
-            raise HTTPException(status_code=403, detail="Access denied")
-        
-        if not file_path.exists():
+        case = await asyncio.to_thread(load_application, settings.app.storage_root, app_id)
+        stored = next((file for file in case.files if file.filename == filename), None) if case else None
+        if stored is None:
             raise HTTPException(status_code=404, detail="File not found")
-        
-        # Determine media type
-        suffix = file_path.suffix.lower()
+        body = await asyncio.to_thread(load_file_content, stored)
+        if body is None:
+            raise HTTPException(status_code=404, detail="File not found")
+
+        suffix = Path(stored.filename).suffix.lower()
         media_types = {
             ".pdf": "application/pdf",
             ".png": "image/png",
@@ -719,17 +729,14 @@ async def get_application_file(app_id: str, filename: str):
         }
         media_type = media_types.get(suffix, "application/octet-stream")
         
-        # For PDFs, allow inline viewing in iframes/object tags
-        headers = {}
-        if suffix == ".pdf":
-            headers["Content-Disposition"] = f"inline; filename=\"{filename}\""
-            headers["X-Content-Type-Options"] = "nosniff"
-        
-        return FileResponse(
-            path=str(file_path),
-            media_type=media_type,
-            filename=filename,
-            headers=headers if headers else None,
+        disposition = "inline" if suffix in media_types else "attachment"
+        return Response(
+            body, media_type=media_type,
+            headers={
+                "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(stored.filename, safe='')}",
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
         )
     except HTTPException:
         raise
@@ -2281,6 +2288,7 @@ async def chat_with_application(app_id: str, request: ChatRequest):
             rag_query = f"{request.message} Context: {doc_context}"
         
         # Get policy context - use RAG if enabled, otherwise full policies
+        iq_evidence = None
         rag_result = None
         rag_citations = []
         
@@ -2288,7 +2296,8 @@ async def chat_with_application(app_id: str, request: ChatRequest):
         fallback_context = format_policies_for_persona(settings.app.prompts_root, persona)
         
         if iq_endpoint():
-            policies_context = await pilot_policy_context(persona)
+            iq_evidence = await pilot_policy_context(persona)
+            policies_context = iq_evidence.context or "No cited policy evidence. Defer to a reviewer."
         elif settings.rag.enabled:
             try:
                 from app.rag.service import get_rag_service
@@ -2418,7 +2427,9 @@ async def chat_with_application(app_id: str, request: ChatRequest):
         }
         
         # Add RAG metadata if available
-        if rag_result and not rag_result.used_fallback:
+        if iq_evidence is not None:
+            response_data["rag"] = iq_metadata(iq_evidence)
+        elif rag_result and not rag_result.used_fallback:
             response_data["rag"] = {
                 "enabled": True,
                 "chunks_retrieved": rag_result.chunks_retrieved,
@@ -2459,6 +2470,10 @@ def get_app_conversations_dir(storage_root: str, app_id: str) -> Path:
 
 def load_conversation(storage_root: str, app_id: str, conversation_id: str) -> Optional[dict]:
     """Load a conversation from disk."""
+    state = PilotState(storage_root)
+    record = state.get("conversation", app_id, conversation_id)
+    if record is not None or state.container is not None:
+        return record
     conv_file = get_app_conversations_dir(storage_root, app_id) / f"{conversation_id}.json"
     if conv_file.exists():
         try:
@@ -2469,15 +2484,15 @@ def load_conversation(storage_root: str, app_id: str, conversation_id: str) -> O
 
 
 def save_conversation(storage_root: str, app_id: str, conversation: dict) -> None:
-    """Save a conversation to disk."""
-    conv_dir = get_app_conversations_dir(storage_root, app_id)
-    conv_dir.mkdir(parents=True, exist_ok=True)
-    conv_file = conv_dir / f"{conversation['id']}.json"
-    conv_file.write_text(json.dumps(conversation, indent=2), encoding="utf-8")
+    PilotState(storage_root).put("conversation", app_id, conversation["id"], conversation)
 
 
 def list_conversations(storage_root: str, app_id: str) -> List[dict]:
     """List all conversations for an application."""
+    state = PilotState(storage_root)
+    rows = state.list("conversation", app_id)
+    if rows or state.container is not None:
+        return [summarize_conversation(row) for row in rows]
     conv_dir = get_app_conversations_dir(storage_root, app_id)
     if not conv_dir.exists():
         return []
@@ -2515,6 +2530,20 @@ def list_conversations(storage_root: str, app_id: str) -> List[dict]:
     return conversations
 
 
+def summarize_conversation(conversation: dict) -> dict:
+    messages = conversation.get("messages", [])
+    first = next((msg.get("content", "") for msg in messages if msg.get("role") == "user"), "")
+    return {
+        "id": conversation["id"],
+        "application_id": conversation["application_id"],
+        "title": conversation.get("title", "Untitled Conversation"),
+        "created_at": conversation.get("created_at", ""),
+        "updated_at": conversation.get("updated_at", ""),
+        "message_count": len(messages),
+        "preview": first[:100] + ("..." if len(first) > 100 else "") if first else None,
+    }
+
+
 def generate_conversation_title(first_message: str) -> str:
     """Generate a title from the first user message."""
     # Take first 50 chars and clean up
@@ -2529,7 +2558,7 @@ async def get_application_conversations(app_id: str):
     """List all conversations for an application."""
     try:
         settings = load_settings()
-        conversations = list_conversations(settings.app.storage_root, app_id)
+        conversations = await asyncio.to_thread(list_conversations, settings.app.storage_root, app_id)
         return {"conversations": conversations}
     except Exception as e:
         logger.error("Failed to list conversations for %s: %s", app_id, e, exc_info=True)
@@ -2537,10 +2566,19 @@ async def get_application_conversations(app_id: str):
 
 
 @app.get("/api/conversations")
-async def get_all_conversations(limit: int = 50):
+async def get_all_conversations(limit: int = Query(50, ge=1, le=100)):
     """List conversations across all applications."""
     try:
         settings = load_settings()
+        def load_summaries():
+            state = PilotState(settings.app.storage_root)
+            rows = state.list("conversation", limit=limit)
+            if rows or state.container is not None:
+                return [summarize_conversation(row) for row in rows]
+            return None
+        summaries = await asyncio.to_thread(load_summaries)
+        if summaries is not None:
+            return {"conversations": summaries}
         storage_root = Path(settings.app.storage_root)
         
         all_conversations = []
@@ -2606,7 +2644,7 @@ async def get_conversation(app_id: str, conversation_id: str):
     """Get a specific conversation with all messages."""
     try:
         settings = load_settings()
-        conversation = load_conversation(settings.app.storage_root, app_id, conversation_id)
+        conversation = await asyncio.to_thread(load_conversation, settings.app.storage_root, app_id, conversation_id)
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
         return conversation
@@ -2622,6 +2660,11 @@ async def delete_conversation(app_id: str, conversation_id: str):
     """Delete a conversation."""
     try:
         settings = load_settings()
+        state = PilotState(settings.app.storage_root)
+        if await asyncio.to_thread(state.delete, "conversation", app_id, conversation_id):
+            return {"success": True}
+        if state.container is not None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
         conv_file = get_app_conversations_dir(settings.app.storage_root, app_id) / f"{conversation_id}.json"
         if not conv_file.exists():
             raise HTTPException(status_code=404, detail="Conversation not found")
@@ -2653,7 +2696,7 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
         
         # Load or create conversation
         if request.conversation_id:
-            conversation = load_conversation(settings.app.storage_root, app_id, request.conversation_id)
+            conversation = await asyncio.to_thread(load_conversation, settings.app.storage_root, app_id, request.conversation_id)
             if not conversation:
                 raise HTTPException(status_code=404, detail="Conversation not found")
         else:
@@ -2690,6 +2733,7 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
             rag_query = f"{request.message} Context: {doc_context}"
         
         # Get policy context - use RAG if enabled, otherwise full policies
+        iq_evidence = None
         rag_result = None
         rag_citations = []
         
@@ -2697,7 +2741,8 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
         fallback_context = format_policies_for_persona(settings.app.prompts_root, persona)
         
         if iq_endpoint():
-            policies_context = await pilot_policy_context(persona)
+            iq_evidence = await pilot_policy_context(persona)
+            policies_context = iq_evidence.context or "No cited policy evidence. Defer to a reviewer."
         elif settings.rag.enabled:
             try:
                 from app.rag.service import get_rag_service
@@ -2817,11 +2862,6 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
         conversation["updated_at"] = assistant_message["timestamp"]
         
         # Save conversation
-        save_conversation(settings.app.storage_root, app_id, conversation)
-        
-        logger.info("Conversation: Saved conversation %s with %d messages", 
-                   conversation["id"], len(conversation["messages"]))
-        
         # Build response with optional RAG metadata
         response_data = {
             "conversation_id": conversation["id"],
@@ -2831,7 +2871,9 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
         }
         
         # Add RAG metadata if available
-        if rag_result and not rag_result.used_fallback:
+        if iq_evidence is not None:
+            response_data["rag"] = iq_metadata(iq_evidence)
+        elif rag_result and not rag_result.used_fallback:
             response_data["rag"] = {
                 "enabled": True,
                 "chunks_retrieved": rag_result.chunks_retrieved,
@@ -2847,6 +2889,9 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
                 "fallback_reason": rag_result.fallback_reason,
             }
         
+        if "rag" in response_data:
+            conversation["messages"][-1]["rag"] = response_data["rag"]
+        await asyncio.to_thread(save_conversation, settings.app.storage_root, app_id, conversation)
         return response_data
     
     except HTTPException:
@@ -3208,7 +3253,7 @@ async def list_demo_patients():
     Returns patient IDs that can be used with the orchestration endpoint.
     """
     try:
-        from data.mock.fixtures import get_patient_profiles
+        from app.agents.fixtures import get_patient_profiles
         
         profiles = get_patient_profiles()
         patients = [
@@ -3270,7 +3315,7 @@ class AppleHealthConsentRequest(BaseModel):
 
 
 @app.post("/api/end-user/login")
-async def end_user_login(request: EndUserLoginRequest):
+async def end_user_login(request: EndUserLoginRequest, http_request: Request):
     """
     Create an end-user session (demo authentication).
     
@@ -3297,16 +3342,17 @@ async def end_user_login(request: EndUserLoginRequest):
             raise HTTPException(status_code=400, detail="Invalid date of birth")
         
         # Create session (SSN is NOT stored)
-        session = user_session_store.create_session(
+        session = await asyncio.to_thread(
+            user_session_store.create_session,
             first_name=request.first_name,
             last_name=request.last_name,
             date_of_birth=dob,
             biological_sex=request.biological_sex,
+            owner_object_id=http_request.state.user.object_id,
         )
         
         logger.info(
-            "END USER LOGIN: Created session %s for user %s (%s)",
-            session.session_id, session.user_id, session.profile.full_name
+            "Created a synthetic applicant session for the signed-in reviewer",
         )
         
         return {
@@ -3323,11 +3369,11 @@ async def end_user_login(request: EndUserLoginRequest):
 
 
 @app.get("/api/end-user/session/{session_id}")
-async def get_end_user_session(session_id: str):
+async def get_end_user_session(session_id: str, request: Request):
     """Get the current state of an end-user session."""
     from app.end_user import user_session_store
     
-    session = user_session_store.get_session(session_id)
+    session = await asyncio.to_thread(user_session_store.get_session, session_id, request.state.user.object_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     
@@ -3338,7 +3384,7 @@ async def get_end_user_session(session_id: str):
 
 
 @app.post("/api/end-user/connect-apple-health")
-async def connect_apple_health(request: AppleHealthConsentRequest):
+async def connect_apple_health(request: AppleHealthConsentRequest, http_request: Request):
     """
     Simulate Apple Health connection with consent.
     
@@ -3352,7 +3398,7 @@ async def connect_apple_health(request: AppleHealthConsentRequest):
     
     try:
         # Get session
-        session = user_session_store.get_session(request.session_id)
+        session = await asyncio.to_thread(user_session_store.get_session, request.session_id, http_request.state.user.object_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         
@@ -3377,7 +3423,7 @@ async def connect_apple_health(request: AppleHealthConsentRequest):
         session.apple_health_connected = True
         session.apple_health_consent_timestamp = datetime.now(timezone.utc)
         session.apple_health_data = apple_health_data.to_health_metrics_dict()
-        user_session_store.update_session(session)
+        await asyncio.to_thread(user_session_store.update_session, session)
         
         logger.info(
             "END USER APPLE HEALTH: Mock data generated for user %s - BMI=%.1f, Steps=%d, HR=%d",
@@ -3399,7 +3445,7 @@ async def connect_apple_health(request: AppleHealthConsentRequest):
         # Update session with application ID
         session.application_id = app_id
         session.application_created_at = datetime.now(timezone.utc)
-        user_session_store.update_session(session)
+        await asyncio.to_thread(user_session_store.update_session, session)
         
         # Get full health data with all 7 categories
         full_health_data = apple_health_data.to_health_metrics_dict()
@@ -3539,7 +3585,7 @@ async def _create_application_from_apple_health(
 
 
 @app.post("/api/end-user/run-risk-analysis/{session_id}")
-async def run_end_user_risk_analysis(session_id: str, use_demo: bool = False):
+async def run_end_user_risk_analysis(session_id: str, request: Request, use_demo: bool = False):
     """
     Run risk analysis for an end-user application.
     
@@ -3554,7 +3600,7 @@ async def run_end_user_risk_analysis(session_id: str, use_demo: bool = False):
     from app.end_user import user_session_store
     
     # Get session
-    session = user_session_store.get_session(session_id)
+    session = await asyncio.to_thread(user_session_store.get_session, session_id, request.state.user.object_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     
@@ -3581,7 +3627,7 @@ async def run_end_user_risk_analysis(session_id: str, use_demo: bool = False):
         # Update session with results
         session.risk_analysis_completed = True
         session.risk_analysis_workflow_id = result.get("workflow_id")
-        user_session_store.update_session(session)
+        await asyncio.to_thread(user_session_store.update_session, session)
         
         logger.info("=" * 60)
         logger.info("END USER AGENT EXECUTION COMPLETED")
@@ -3606,7 +3652,7 @@ async def run_end_user_risk_analysis(session_id: str, use_demo: bool = False):
 
 
 @app.get("/api/end-user/run-risk-analysis-stream/{session_id}")
-async def run_end_user_risk_analysis_stream(session_id: str, use_demo: bool = False):
+async def run_end_user_risk_analysis_stream(session_id: str, request: Request, use_demo: bool = False):
     """
     Run risk analysis with real-time progress streaming (SSE) for end-user.
     
@@ -3615,7 +3661,7 @@ async def run_end_user_risk_analysis_stream(session_id: str, use_demo: bool = Fa
     from app.end_user import user_session_store
     
     # Get session
-    session = user_session_store.get_session(session_id)
+    session = await asyncio.to_thread(user_session_store.get_session, session_id, request.state.user.object_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     
@@ -3639,7 +3685,7 @@ async def run_end_user_risk_analysis_stream(session_id: str, use_demo: bool = Fa
 
 
 @app.get("/api/end-user/application/{session_id}")
-async def get_end_user_application(session_id: str):
+async def get_end_user_application(session_id: str, request: Request):
     """
     Get the application data for an end-user session.
     
@@ -3647,7 +3693,7 @@ async def get_end_user_application(session_id: str):
     """
     from app.end_user import user_session_store
     
-    session = user_session_store.get_session(session_id)
+    session = await asyncio.to_thread(user_session_store.get_session, session_id, request.state.user.object_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     
@@ -3672,11 +3718,11 @@ async def get_end_user_application(session_id: str):
 
 
 @app.delete("/api/end-user/session/{session_id}")
-async def end_user_logout(session_id: str):
+async def end_user_logout(session_id: str, request: Request):
     """End an end-user session (logout)."""
     from app.end_user import user_session_store
     
-    deleted = user_session_store.delete_session(session_id)
+    deleted = await asyncio.to_thread(user_session_store.delete_session, session_id, request.state.user.object_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Session not found")
     

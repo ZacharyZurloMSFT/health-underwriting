@@ -21,6 +21,37 @@ class PolicyEvidence:
     context: str
     references: list[dict]
 
+    def citations(self) -> list[dict[str, str]]:
+        citations = []
+        seen = set()
+        for ref in self.references:
+            if ref.get("type") != "file":
+                continue
+            snippet = (ref.get("sourceData") or {}).get("snippet")
+            name = ref.get("docName")
+            if not isinstance(snippet, str) or not isinstance(name, str) or not name:
+                continue
+            fields = {}
+            for line in snippet.splitlines()[:12]:
+                key, sep, value = line.partition(":")
+                if sep and key in {"Title", "Policy ID", "Version"}:
+                    fields.setdefault(key, value.strip())
+            policy_id = fields.get("Policy ID") or name
+            version = fields.get("Version", "")
+            if (policy_id, version) in seen:
+                continue
+            seen.add((policy_id, version))
+            citations.append({
+                "policy_id": policy_id,
+                "policy_name": fields.get("Title") or name,
+                "version": version,
+                "chunk_type": "policy excerpt",
+                "source": "foundry_iq",
+                "document_name": name,
+                "excerpt": snippet[:2200],
+            })
+        return citations
+
 
 class PolicyRetrievalError(RuntimeError):
     pass

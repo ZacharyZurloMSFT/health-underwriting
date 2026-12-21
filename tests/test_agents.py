@@ -808,6 +808,16 @@ class TestAuditAndTraceAgent:
                 key_decisions=["Premium increase 15%", "Approved with adjustment"],
             ),
             AgentOutputRecord(
+                agent_id="BusinessRulesValidationAgent",
+                execution_id=str(uuid4()),
+                timestamp=now,
+                execution_time_ms=25.0,
+                success=True,
+                input_summary="proposed underwriting decision",
+                output_summary="business rules verified",
+                key_decisions=["Draft meets eligibility rules"],
+            ),
+            AgentOutputRecord(
                 agent_id="BiasAndFairnessAgent",
                 execution_id=str(uuid4()),
                 timestamp=now,

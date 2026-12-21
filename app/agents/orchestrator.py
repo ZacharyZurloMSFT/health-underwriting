@@ -152,7 +152,7 @@ class AgentProgress:
 # Type alias for progress callback
 ProgressCallback = Callable[[AgentProgress], None]
 
-from data.mock.schemas import (
+from .schemas import (
     DecisionStatus,
     HealthMetrics,
     PatientProfile,
@@ -161,7 +161,7 @@ from data.mock.schemas import (
     RiskLevel,
     UnderwritingDecision,
 )
-from data.mock.fixtures import (
+from .fixtures import (
     get_patient_by_id,
     get_healthy_patient_metrics,
     get_moderate_risk_metrics,
@@ -1699,7 +1699,7 @@ Return JSON:
                 )
                 parsed = result.get("parsed") or {}
                 
-                from data.mock.schemas import DataQualityLevel, QualityFlag
+                from .schemas import DataQualityLevel, QualityFlag
                 quality_level_str = parsed.get("data_quality_level", "good").lower()
                 quality_level = DataQualityLevel(quality_level_str) if quality_level_str in ["poor", "fair", "good", "excellent"] else DataQualityLevel.GOOD
                 
@@ -2039,7 +2039,7 @@ Provide JSON:
             
             # Extract bias flags
             bias_flags_raw = parsed.get("bias_flags", [])
-            from data.mock.schemas import BiasFlag
+            from .schemas import BiasFlag
             bias_flags = []
             for i, flag in enumerate(bias_flags_raw):
                 if isinstance(flag, dict):
@@ -2359,7 +2359,7 @@ Return JSON:
         
         if output is None:
             # Build proper DecisionSummary with UnderwritingDecision for local agent
-            from data.mock.schemas import PremiumAdjustment, DataQualityLevel
+            from .schemas import PremiumAdjustment, DataQualityLevel
             
             # Map risk level string to enum
             risk_level_map = {
@@ -2946,7 +2946,7 @@ Return JSON:
         For Apple Health apps, uses the structured health_metrics from llm_outputs.
         For traditional apps, simulates based on lifestyle factors.
         """
-        from data.mock.schemas import (
+        from .schemas import (
             ActivityMetrics, HeartRateMetrics, SleepMetrics, HealthTrends,
             FitnessMetrics, MobilityMetrics, ExerciseMetrics, BodyMetrics
         )
@@ -3174,7 +3174,7 @@ Return JSON:
     
     def _build_patient_profile_from_application(self, validated_input: OrchestratorInput) -> PatientProfile:
         """Build PatientProfile from real application data."""
-        from data.mock.schemas import PatientDemographics, MedicalHistory
+        from .schemas import PatientDemographics, MedicalHistory
         from datetime import date
         
         llm_outputs = validated_input.llm_outputs or {}
@@ -3353,7 +3353,7 @@ Return JSON:
         profile = get_patient_by_id(patient_id)
         if profile is None:
             # Create minimal profile for unknown patients
-            from data.mock.fixtures import get_sample_patient_profiles
+            from .fixtures import get_sample_patient_profiles
             profiles = get_sample_patient_profiles()
             if profiles:
                 return profiles[0]  # Return first profile as default
