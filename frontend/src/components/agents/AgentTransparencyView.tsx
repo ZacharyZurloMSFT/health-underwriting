@@ -62,7 +62,7 @@ export default function AgentTransparencyView({
           <div>
             <h2 className="text-lg font-bold text-slate-900">Agent Orchestration</h2>
             <p className="text-sm text-slate-500">
-              Multi-agent underwriting decision • {sortedRecords.length} agents executed
+              Underwriting draft • {sortedRecords.length} workflow steps completed
             </p>
           </div>
         </div>
@@ -76,7 +76,7 @@ export default function AgentTransparencyView({
 
       {/* Final Decision Summary */}
       <CollapsibleSection
-        title="Final Decision"
+        title="Draft Recommendation"
         icon={<Eye className="w-4 h-4" />}
         defaultOpen={defaultExpanded}
         accentColor="emerald"
