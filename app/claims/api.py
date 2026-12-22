@@ -902,7 +902,7 @@ async def get_claim_assessment(claim_id: str) -> ClaimAssessmentResponse:
             fault_determination=liability_data.get("fault_determination", "Pending"),
             fault_percentage=liability_data.get("fault_percentage", 0),
             contributing_factors=liability_data.get("contributing_factors", []),
-            liability_notes=liability_data.get("liability_notes"),
+            liability_notes=liability_data.get("liability_notes") or "",
         )
         
         # Build fraud indicators
@@ -923,7 +923,7 @@ async def get_claim_assessment(claim_id: str) -> ClaimAssessmentResponse:
                 policy_citations.append(PolicyCitationItem(
                     policy_id=citation.get("policy_id", ""),
                     policy_name=citation.get("policy_name", citation.get("title", "")),
-                    section=citation.get("section"),
+                    section=citation.get("section") or "",
                     citation_text=citation.get("citation_text", citation.get("text", "")),
                     relevance_score=citation.get("relevance_score", citation.get("relevance", 0.9)),
                     supports_coverage=citation.get("supports_coverage", True),
@@ -933,8 +933,8 @@ async def get_claim_assessment(claim_id: str) -> ClaimAssessmentResponse:
         payout_data = assessment_data.get("payout_recommendation", {})
         payout = PayoutRecommendationResponse(
             recommended_amount=payout_data.get("recommended_amount", 0.0),
-            min_amount=payout_data.get("min_amount"),
-            max_amount=payout_data.get("max_amount"),
+            min_amount=payout_data.get("min_amount") or 0.0,
+            max_amount=payout_data.get("max_amount") or 0.0,
             breakdown=payout_data.get("breakdown", {}),
             adjustments=payout_data.get("adjustments", []),
         )
@@ -950,8 +950,8 @@ async def get_claim_assessment(claim_id: str) -> ClaimAssessmentResponse:
             policy_citations=policy_citations,
             payout_recommendation=payout,
             adjuster_decision=assessment_data.get("adjuster_decision"),
-            created_at=assessment_data.get("created_at", ""),
-            updated_at=assessment_data.get("updated_at"),
+            created_at=assessment_data.get("created_at") or "",
+            updated_at=assessment_data.get("updated_at") or "",
         )
     except Exception as e:
         logger.error(f"Failed to build assessment response: {e}")
@@ -1023,11 +1023,14 @@ async def search_policies(request: PolicySearchRequest) -> PolicySearchResponse:
     
     try:
         # Use lower threshold for policy search UI (single keywords often score lower)
-        results = await search_service.hybrid_search(
-            query=request.query,
-            top_k=request.top_k,
-            similarity_threshold=0.3,  # Lower threshold for keyword searches
-        )
+        if request.category:
+            results = await search_service.filtered_search(
+                query=request.query, category=request.category, top_k=request.top_k, similarity_threshold=0.3
+            )
+        else:
+            results = await search_service.hybrid_search(
+                query=request.query, top_k=request.top_k, similarity_threshold=0.3
+            )
         
         return PolicySearchResponse(
             query=request.query,

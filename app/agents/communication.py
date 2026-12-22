@@ -24,7 +24,7 @@ from __future__ import annotations
 from typing import List, Optional
 from pydantic import Field
 
-from data.mock.schemas import (
+from .schemas import (
     UnderwritingDecision,
     RiskLevel,
     DecisionStatus,

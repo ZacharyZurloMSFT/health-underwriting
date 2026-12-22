@@ -836,6 +836,7 @@ def create_or_update_custom_analyzer(
             "enableLayout": True,
             "tableFormat": "markdown",
             "estimateFieldSourceAndConfidence": settings.enable_confidence_scores,
+            "estimateSourceAndConfidence": settings.enable_confidence_scores,
         }
     
     # Build the analyzer configuration
@@ -846,7 +847,7 @@ def create_or_update_custom_analyzer(
         "config": config,
         "fieldSchema": field_schema,
         "models": {
-            "completion": "gpt-4.1",  # Use gpt-4.1-mini for cost efficiency
+            "completion": settings.completion_model,
         },
     }
     
@@ -1070,7 +1071,7 @@ def extract_fields_with_confidence(payload: Dict[str, Any]) -> Dict[str, FieldCo
     # Log extraction results for debugging
     logger.info("Extracted %d fields with confidence scores", len(fields))
     for name, field in fields.items():
-        logger.debug("Field %s: value=%s, confidence=%.2f", name, field.value, field.confidence)
+        logger.debug("Field %s: confidence=%.2f", name, field.confidence)
     
     return fields
 

@@ -17,7 +17,7 @@
 
 ---
 
-> **Note:** This repo was based on [https://github.com/JawadAminMSFT/WorkbenchIQ](https://github.com/JawadAminMSFT/WorkbenchIQ)
+> **Note:** This repo was based on [WorkbenchIQ](https://github.com/JawadAminMSFT/WorkbenchIQ). The agent schemas, synthetic fixtures, compatibility shims, and execution metadata were restored from the [MIT-licensed InsureAI upstream](https://github.com/alipouw13/health-underwriting/tree/e281d4452e06cfc299c714c969b0a7f28d8ba2b8).
 
 ---
 
@@ -353,18 +353,72 @@ InsureAI delivers measurable business impact across insurance operations:
 
 | Model | Deployment Name | Purpose |
 |-------|-----------------|---------|
-| `gpt-4.1` or `gpt-4o` | `gpt-4.1` | Document analysis, risk assessment |
-| `gpt-4.1-mini` | `gpt-4.1-mini` | Chat (cost-optimized) |
+| `gpt-6-luna` | `gpt-6-luna` | Evidence synthesis, chat, and drafts |
+| `gpt-5.2` | `gpt-5.2` | Content Understanding analyzer completion |
+| `text-embedding-3-large` | `text-embedding-3-large` | Content Understanding analyzer defaults |
 | `text-embedding-3-small` | `text-embedding-3-small` | RAG embeddings (optional) |
 
 ---
+
+## New Microsoft Foundry pilot
+
+The migration branch is for synthetic cases only. The Azure foundation is defined
+in `infra/main.bicep`; review `az deployment group what-if` for
+`rg-solution-accelerators` before deploying. Model availability and capacity must
+be confirmed in the target subscription. The Hosted Agent specifications live
+in `azure.yaml` and use the new Foundry project endpoint, not Classic threads.
+
+After the foundation is deployed and the deployment identity has the necessary
+data-plane roles, export the Bicep outputs as environment variables. Run
+`uv run python -m scripts.setup_content_understanding` for the GA analyzer
+defaults and `uv run python -m scripts.setup_foundry_iq` to index only the checked-in
+synthetic policy files with a Foundry IQ file source. Never use the
+applications container as a policy source. Deploy Hosted Agents only into
+the project named in the Bicep output.
+
+When publishing the app, use Entra authentication at the only public ingress.
+FastAPI must bind to `127.0.0.1:8000` with `--no-proxy-headers` and be reachable
+only from the same-replica Next.js proxy. Assign `InsureAI.Admin` or
+`InsureAI.Reviewer` through the Entra enterprise app; do not trust these roles
+from a client-controlled header. The Service Bus worker runs separately via
+`uv run python -m app.worker`. Do not expose the workbench until Entra sign-in,
+app assignments, queue permissions, and case isolation have been verified. Chat conversations and synthetic applicant
+sessions use the Cosmos `pilot_state` container in Azure. Conversations expire
+30 days after the last write and applicant sessions expire 24 hours after the
+last write.
+
+To check quality against human-reviewed synthetic cases, run
+`uv run python -m scripts.evaluate_reviewed_cases reviewed-cases.jsonl`.
+Each record needs a `case_id`, `synthetic: true`, a `reviewed_by` label, and
+`expected` and `actual` objects with `fields`, `policy_versions` (policy ID and
+version pairs), and `disposition`. The command scores evidence, versioned
+citations, and reviewer disposition separately. Use `--minimum-cases` and
+`--minimum-score` to set the release gate. Runtime format checks are not
+a substitute for this evaluation.
+
+The synthetic underwriting pilot holds decisions and pricing when consent or
+minimum applicant evidence is missing. For an uploaded application, a reviewer
+must verify affirmative consent against a specific extracted source page.
+Applicant name, date of birth, requested product, and coverage amount must be
+present in document extraction, not inferred from model summaries. Until then,
+the only reviewer disposition is **Request more information**. Sign-off and
+automated results are not coverage decisions.
+
+Open **Agent Insights** in the workbench header to run the selected sample
+case. The run controls stay disabled until the required evidence has been
+verified. **Run Orchestration** calls the hosted agents; **Demo Mode** uses
+local logic.
+
+Automotive Claims is unavailable in deployments without its PostgreSQL
+backend. Its legacy upload and processing endpoints are not a complete claims
+workflow; enabling the database alone does not make claims processing ready.
 
 ## Quick Start
 
 ### Prerequisites
 
-- **Python 3.10+** with [uv](https://github.com/astral-sh/uv) (recommended) or pip
-- **Node.js 18+** with npm
+- **Python 3.13** with [uv](https://github.com/astral-sh/uv)
+- **Node.js 24 LTS** with npm
 - **Azure CLI** (`az login` for Azure AD authentication)
 - **Azure Subscription** with required resources provisioned
 
@@ -372,14 +426,14 @@ InsureAI delivers measurable business impact across insurance operations:
 
 ```bash
 # Clone the repository
-git clone https://github.com/alipouw13/health-underwriting.git
+git clone https://github.com/ZacharyZurloMSFT/health-underwriting.git
 cd health-underwriting
 
 # Install Python dependencies
-uv sync
+uv sync --locked
 
 # Install frontend dependencies
-cd frontend && npm install && cd ..
+cd frontend && npm ci && cd ..
 ```
 
 ### 2. Configure Environment
@@ -393,9 +447,9 @@ AZURE_CONTENT_UNDERSTANDING_USE_AZURE_AD=true
 
 # === AZURE OPENAI ===
 AZURE_OPENAI_ENDPOINT=https://your-openai.openai.azure.com
-AZURE_OPENAI_API_KEY=your-api-key
-AZURE_OPENAI_DEPLOYMENT_NAME=gpt-4.1
-AZURE_OPENAI_CHAT_DEPLOYMENT_NAME=gpt-4.1-mini
+AZURE_OPENAI_USE_AZURE_AD=true
+AZURE_OPENAI_DEPLOYMENT_NAME=gpt-6-luna
+AZURE_OPENAI_CHAT_DEPLOYMENT_NAME=gpt-6-luna
 
 # === STORAGE ===
 STORAGE_BACKEND=azure_blob
@@ -408,8 +462,9 @@ AZURE_COSMOS_DATABASE_NAME=underwriting-agents
 
 # === AGENT EXECUTION ===
 AGENT_EXECUTION_ENABLED=true
-USE_FOUNDRY_AGENTS=true
+USE_FOUNDRY_AGENTS=false
 AZURE_AI_PROJECT_ENDPOINT=https://your-project.services.ai.azure.com/api/projects/your-project
+INSUREAI_LOCAL_DEMO=true
 
 # === FOUNDRY EVALUATIONS ===
 FOUNDRY_EVALUATIONS_ENABLED=true
@@ -419,10 +474,10 @@ FOUNDRY_EVALUATIONS_ENABLED=true
 
 ```bash
 # Terminal 1: Start API server
-uv run python -m uvicorn api_server:app --reload --port 8000
+uv run python -m uvicorn api_server:app --reload --host 127.0.0.1 --no-proxy-headers --port 8000
 
 # Terminal 2: Start frontend
-cd frontend && npm run dev
+cd frontend && npm run dev -- --hostname 127.0.0.1
 ```
 
 ### 4. Access the Application
@@ -434,82 +489,29 @@ cd frontend && npm run dev
 | **API Docs** | http://localhost:8000/docs |
 | **End User Portal** | http://localhost:3000 (select "End User" persona) |
 
+### Run the backend CI checks
+
+From the repository root, run the same backend test suite as GitHub Actions:
+
+```bash
+uv sync --locked
+uv run --locked pytest --ignore=tests/integration
+```
+
+The local underwriting workflow and the Automotive Claims policy tests use test
+fixtures and mocks. This suite does not verify calls to a live Foundry project
+or a deployed claims database.
+
 ---
 
 ## Deployment Guide
 
 ### Development Environment Setup
-
-1. **Provision Azure Resources**
-   ```bash
-   # Login to Azure
-   az login
-   
-   # Create resource group
-   az group create --name rg-insureai-dev --location eastus2
-   
-   # Create Azure OpenAI resource
-   az cognitiveservices account create \
-     --name aoai-insureai-dev \
-     --resource-group rg-insureai-dev \
-     --kind OpenAI \
-     --sku S0 \
-     --location eastus2
-   
-   # Create Cosmos DB account
-   az cosmosdb create \
-     --name cosmos-insureai-dev \
-     --resource-group rg-insureai-dev \
-     --locations regionName=eastus2 failoverPriority=0
-   
-   # Create Storage Account
-   az storage account create \
-     --name stinsureaidev \
-     --resource-group rg-insureai-dev \
-     --sku Standard_LRS
-   ```
-
-2. **Deploy OpenAI Models**
-   ```bash
-   # Deploy GPT-4.1
-   az cognitiveservices account deployment create \
-     --name aoai-insureai-dev \
-     --resource-group rg-insureai-dev \
-     --deployment-name gpt-4.1 \
-     --model-name gpt-4.1 \
-     --model-version "2024-04-01-preview" \
-     --sku-capacity 10 \
-     --sku-name Standard
-   ```
-
-3. **Create AI Foundry Project**
-   - Navigate to [Azure AI Foundry Portal](https://ai.azure.com)
-   - Create new project linked to your Azure OpenAI resource
-   - Deploy agents (HealthDataAnalysis, PolicyRisk, Communication) with the tool definitions in `app/agents/agent_tools.py`
-   - Design documents for each feature are in `specs/` for reference
-
-4. **Configure Cosmos DB**
-   ```bash
-   # Create database and containers
-   az cosmosdb sql database create \
-     --account-name cosmos-insureai-dev \
-     --resource-group rg-insureai-dev \
-     --name underwriting-agents
-   
-   az cosmosdb sql container create \
-     --account-name cosmos-insureai-dev \
-     --resource-group rg-insureai-dev \
-     --database-name underwriting-agents \
-     --name underwriting_agent_runs \
-     --partition-key-path /workflow_id
-   ```
-
-5. **Run Locally**
-   ```bash
-   # Ensure .env is configured with all endpoints
-   uv run python -m uvicorn api_server:app --reload --port 8000
-   cd frontend && npm run dev
-   ```
+1. Create a resource group and deploy `infra/main.bicep`.
+2. Configure Content Understanding and Foundry IQ, then deploy Hosted Agents with `scripts/deploy_hosted_agents.ps1`.
+3. Deploy `infra/hosting.bicep` with the deployment operator's Entra object ID as `bootstrapPrincipal`. Build the two images with the Dockerfiles in `infra/`.
+4. Create a single-tenant Entra enterprise app with assignment required, the `InsureAI.Admin` and `InsureAI.Reviewer` app roles, and the Container Apps `/.auth/login/aad/callback` web redirect URI. Enable **ID tokens** for the Container Apps `code id_token` hybrid login flow; leave implicit **access tokens** disabled. Store its client secret as `entra-client-secret` in the deployment vault. Never add it to `.env` or check it into the repo.
+5. Deploy `infra/release.bicep` with the two image tags and the Entra client ID. Verify it with `publicIngress=false` first. Enable public ingress only once Entra auth is active on the web app. The worker has no ingress. The web container's `/readyz` probe checks FastAPI over loopback, so Azure waits for both containers before routing requests, including after scaling from zero. Use `/.auth/login/aad?post_login_redirect_uri=%2F` for an explicit browser sign-in. Verify the callback completes and the authenticated API responds; reaching the Entra login page alone is not a sign-in test.
 
 ### Production Deployment Considerations
 

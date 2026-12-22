@@ -2,15 +2,17 @@
 End User Session Management
 
 DEMO ONLY - NOT FOR PRODUCTION USE
-This module provides simple in-memory session management for end-user demo flow.
-No real authentication is performed.
+Synthetic applicant state is separate from the Entra session.
 """
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
+import json
 from typing import Any, Dict, Optional
-import threading
+
+from app.config import load_settings
+from app.pilot_state import PilotState
 
 
 @dataclass
@@ -45,6 +47,7 @@ class EndUserSession:
     user_id: str
     profile: EndUserProfile
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    owner_object_id: str = "local-demo"
     
     # Flow state
     apple_health_connected: bool = False
@@ -101,16 +104,12 @@ class EndUserSession:
 
 class EndUserSessionStore:
     """
-    In-memory session store for end-user sessions.
-    
-    DEMO ONLY - Sessions are lost on server restart.
-    For production, use a proper session store (Redis, database, etc.)
+    Persist synthetic session state under the signed-in user's partition.
     """
-    
-    def __init__(self):
-        self._sessions: Dict[str, EndUserSession] = {}
-        self._user_sessions: Dict[str, str] = {}  # user_id -> session_id
-        self._lock = threading.Lock()
+
+    @staticmethod
+    def _state() -> PilotState:
+        return PilotState(load_settings().app.storage_root)
     
     def create_session(
         self,
@@ -118,6 +117,7 @@ class EndUserSessionStore:
         last_name: str,
         date_of_birth: date,
         biological_sex: str = "unknown",
+        owner_object_id: str = "local-demo",
     ) -> EndUserSession:
         """
         Create a new end-user session.
@@ -145,43 +145,28 @@ class EndUserSessionStore:
             session_id=session_id,
             user_id=user_id,
             profile=profile,
+            owner_object_id=owner_object_id,
         )
-        
-        with self._lock:
-            self._sessions[session_id] = session
-            self._user_sessions[user_id] = session_id
-        
+        self.update_session(session)
         return session
-    
-    def get_session(self, session_id: str) -> Optional[EndUserSession]:
-        """Get a session by ID."""
-        return self._sessions.get(session_id)
-    
-    def get_session_by_user_id(self, user_id: str) -> Optional[EndUserSession]:
-        """Get a session by user ID."""
-        session_id = self._user_sessions.get(user_id)
-        if session_id:
-            return self._sessions.get(session_id)
-        return None
-    
+
+    def get_session(self, session_id: str, owner_object_id: str = "local-demo") -> Optional[EndUserSession]:
+        record = self._state().get("session", owner_object_id, session_id)
+        if record is None:
+            return None
+        profile = record.pop("profile")
+        profile["date_of_birth"] = date.fromisoformat(profile["date_of_birth"])
+        for name in ("created_at", "apple_health_consent_timestamp", "application_created_at"):
+            if record.get(name):
+                record[name] = datetime.fromisoformat(record[name])
+        return EndUserSession(profile=EndUserProfile(**profile), **record)
+
     def update_session(self, session: EndUserSession) -> None:
-        """Update a session in the store."""
-        with self._lock:
-            if session.session_id in self._sessions:
-                self._sessions[session.session_id] = session
-    
-    def delete_session(self, session_id: str) -> bool:
-        """Delete a session."""
-        with self._lock:
-            session = self._sessions.pop(session_id, None)
-            if session:
-                self._user_sessions.pop(session.user_id, None)
-                return True
-            return False
-    
-    def list_sessions(self) -> list:
-        """List all active sessions (for debugging)."""
-        return list(self._sessions.values())
+        payload = json.loads(json.dumps(asdict(session), default=lambda value: value.isoformat()))
+        self._state().put("session", session.owner_object_id, session.session_id, payload)
+
+    def delete_session(self, session_id: str, owner_object_id: str = "local-demo") -> bool:
+        return self._state().delete("session", owner_object_id, session_id)
 
 
 # Global session store instance

@@ -60,7 +60,7 @@ export default function ChatHistoryPanel({
       setIsLoading(true);
       setError(null);
       try {
-        const backendUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+        const backendUrl = '';
         const response = await fetch(`${backendUrl}/api/applications/${applicationId}/conversations`);
         if (!response.ok) throw new Error('Failed to load conversations');
         const data = await response.json();
@@ -84,7 +84,7 @@ export default function ChatHistoryPanel({
       setIsLoading(true);
       setError(null);
       try {
-        const backendUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+        const backendUrl = '';
         const response = await fetch(`${backendUrl}/api/conversations?limit=50`);
         if (!response.ok) throw new Error('Failed to load all conversations');
         const data = await response.json();
@@ -103,7 +103,7 @@ export default function ChatHistoryPanel({
   // Refresh conversations when a new one might be created
   const refreshConversations = async () => {
     try {
-      const backendUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+      const backendUrl = '';
       const response = await fetch(`${backendUrl}/api/applications/${applicationId}/conversations`);
       if (response.ok) {
         const data = await response.json();
@@ -138,7 +138,7 @@ export default function ChatHistoryPanel({
     
     setDeletingId(conversationId);
     try {
-      const backendUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+      const backendUrl = '';
       const response = await fetch(
         `${backendUrl}/api/applications/${targetAppId}/conversations/${conversationId}`,
         { method: 'DELETE' }

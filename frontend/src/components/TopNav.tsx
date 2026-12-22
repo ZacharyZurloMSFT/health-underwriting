@@ -43,7 +43,9 @@ export default function TopNav({
   const { flags } = useFeatureFlagsContext();
   
   const hasDocuments = selectedApp?.files && selectedApp.files.length > 0;
-  const hasSourcePages = selectedApp?.markdown_pages && selectedApp.markdown_pages.length > 0;
+  const hasSourcePages = Array.isArray(selectedApp?.markdown_pages)
+    ? selectedApp.markdown_pages.length > 0
+    : Boolean(selectedApp?.document_markdown);
   
   // Check if this is an Apple Health application
   const isAppleHealthApp = selectedApp?.llm_outputs?.is_apple_health === true || 
@@ -167,6 +169,15 @@ export default function TopNav({
 
         {/* Right Side Actions */}
         <div className="flex items-center gap-4">
+          {flags.agent_execution_enabled && !isApplicantMode && (
+            <Link
+              href={selectedApp?.persona === 'underwriting' ? `/agents?app=${encodeURIComponent(selectedApp.id)}` : '/agents'}
+              className="flex items-center gap-2 px-3 py-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
+            >
+              <Bot className="w-4 h-4" />
+              <span className="text-sm">Agent Insights</span>
+            </Link>
+          )}
           <Link
             href="/user"
             className="flex items-center gap-2 px-3 py-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
@@ -203,7 +214,7 @@ export default function TopNav({
             >
               <item.icon className="w-4 h-4" />
               <span>{item.label}</span>
-              {item.count !== undefined && item.count > 0 && (
+              {'count' in item && item.count !== undefined && item.count > 0 && (
                 <span className="ml-1 px-1.5 py-0.5 bg-slate-200 text-slate-600 text-xs rounded">
                   {item.count}
                 </span>

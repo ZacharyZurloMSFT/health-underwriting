@@ -1,166 +1,78 @@
-
 from __future__ import annotations
 
-import json
-import time
-from typing import Any, Dict, List, Optional
+from functools import lru_cache
+from typing import Any
 
-import requests
+from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+from openai import APIError, OpenAI
 
 from .config import OpenAISettings
-from .utils import setup_logging
-
-logger = setup_logging()
-
-# Cache for Azure AD token
-_token_cache: Dict[str, Any] = {}
-
-# Token tracking import (optional - gracefully handle if not available)
-try:
-    from .token_tracker import count_messages_tokens, count_tokens
-    TOKEN_TRACKING_AVAILABLE = True
-except ImportError:
-    TOKEN_TRACKING_AVAILABLE = False
-    logger.debug("Token tracking module not available")
-
-
-
-def _get_azure_ad_token() -> str:
-    """Get Azure AD token for Azure OpenAI using DefaultAzureCredential."""
-    import time as _time
-    
-    # Check cache
-    if _token_cache.get("token") and _token_cache.get("expires_at", 0) > _time.time() + 60:
-        return _token_cache["token"]
-    
-    try:
-        from azure.identity import DefaultAzureCredential
-        credential = DefaultAzureCredential()
-        token = credential.get_token("https://cognitiveservices.azure.com/.default")
-        _token_cache["token"] = token.token
-        _token_cache["expires_at"] = token.expires_on
-        logger.info("Obtained Azure AD token for OpenAI")
-        return token.token
-    except Exception as e:
-        logger.error(f"Failed to get Azure AD token: {e}")
-        raise OpenAIClientError(f"Failed to get Azure AD token: {e}")
 
 
 class OpenAIClientError(Exception):
     pass
 
 
+@lru_cache(maxsize=8)
+def _client(endpoint: str, key: str, entra: bool) -> OpenAI:
+    auth = get_bearer_token_provider(
+        DefaultAzureCredential(), "https://ai.azure.com/.default"
+    ) if entra else key
+    return OpenAI(base_url=f"{endpoint.rstrip('/')}/openai/v1/", api_key=auth, timeout=90)
+
+
+def openai_client(settings: OpenAISettings) -> OpenAI:
+    if not settings.endpoint:
+        raise OpenAIClientError("AZURE_OPENAI_ENDPOINT is required")
+    if not settings.use_azure_ad and not settings.api_key:
+        raise OpenAIClientError("Configure Entra authentication or an Azure OpenAI API key")
+    return _client(settings.endpoint, settings.api_key, settings.use_azure_ad)
+
+
 def chat_completion(
     settings: OpenAISettings,
-    messages: List[Dict[str, str]],
+    messages: list[dict[str, str]],
     temperature: float = 0.0,
     max_tokens: int = 1200,
-    max_retries: int = 3,
-    retry_backoff: float = 1.5,
     deployment_override: str | None = None,
     model_override: str | None = None,
-    api_version_override: str | None = None,
-) -> Dict[str, Any]:
-    """Call Azure OpenAI / Foundry chat completions with retry logic.
-
-    Uses the v1-style chat completions endpoint:
-        POST {endpoint}/openai/deployments/{deployment_name}/chat/completions?api-version=...
-    
-    Args:
-        settings: OpenAI configuration settings
-        messages: List of chat messages
-        temperature: Sampling temperature (0.0 = deterministic)
-        max_tokens: Maximum tokens in response
-        max_retries: Number of retry attempts
-        retry_backoff: Exponential backoff multiplier
-        deployment_override: Optional deployment name to use instead of settings.deployment_name
-        model_override: Optional model name to use instead of settings.model_name
-        api_version_override: Optional API version to use instead of settings.api_version
-    """
-    # Validate settings - api_key is optional when using Azure AD
-    if not settings.endpoint or not settings.deployment_name:
-        raise OpenAIClientError(
-            "Azure OpenAI settings are incomplete. "
-            "Please set AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_DEPLOYMENT_NAME."
-        )
-    
-    if not settings.use_azure_ad and not settings.api_key:
-        raise OpenAIClientError(
-            "Azure OpenAI authentication not configured. "
-            "Either set AZURE_OPENAI_API_KEY or enable Azure AD auth with AZURE_OPENAI_USE_AZURE_AD=true."
-        )
-
+    *,
+    json_schema: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     deployment = deployment_override or settings.deployment_name
-    model = model_override or settings.model_name
-    api_version = api_version_override or settings.api_version
-
-    url = f"{settings.endpoint}/openai/deployments/{deployment}/chat/completions"
-    params = {"api-version": api_version}
-    
-    # Build headers based on auth method
-    headers = {"Content-Type": "application/json"}
-    if settings.use_azure_ad:
-        token = _get_azure_ad_token()
-        headers["Authorization"] = f"Bearer {token}"
-    else:
-        headers["api-key"] = settings.api_key
-
-    body = {
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "model": model,
+    if not deployment:
+        raise OpenAIClientError("AZURE_OPENAI_DEPLOYMENT_NAME is required")
+    options: dict[str, Any] = {}
+    if json_schema is not None:
+        options["text"] = {"format": {
+            "type": "json_schema",
+            "name": "underwriting_result",
+            "strict": True,
+            "schema": json_schema,
+        }}
+    try:
+        # Reasoning deployments don't all accept sampling parameters.
+        response = openai_client(settings).responses.create(
+            model=deployment,
+            input=messages,
+            max_output_tokens=max_tokens,
+            store=False,
+            **options,
+        )
+    except APIError as exc:
+        raise OpenAIClientError(
+            f"Azure OpenAI response failed: {getattr(exc, 'status_code', None) or type(exc).__name__}"
+        ) from None
+    if response.status != "completed" or not response.output_text:
+        raise OpenAIClientError("Azure OpenAI returned no completed text response")
+    usage = response.usage
+    return {
+        "content": response.output_text,
+        "model": response.model or model_override or settings.model_name,
+        "deployment": deployment,
+        "usage": {
+            "prompt_tokens": usage.input_tokens,
+            "completion_tokens": usage.output_tokens,
+            "total_tokens": usage.total_tokens,
+        } if usage else {},
     }
-
-    last_err: Exception | None = None
-    for attempt in range(1, max_retries + 1):
-        try:
-            resp = requests.post(url, headers=headers, params=params, json=body, timeout=60)
-            if resp.status_code >= 400:
-                raise OpenAIClientError(
-                    f"OpenAI API error {resp.status_code}: {resp.text}"
-                )
-
-            data = resp.json()
-            try:
-                choice = data["choices"][0]
-                content = choice["message"]["content"]
-            except Exception as exc:
-                raise OpenAIClientError(
-                    f"Unexpected OpenAI response: {json.dumps(data)}"
-                ) from exc
-
-            usage = data.get("usage", {})
-            
-            # If usage data is missing, estimate using tiktoken
-            if not usage and TOKEN_TRACKING_AVAILABLE:
-                prompt_tokens = count_messages_tokens(messages, model)
-                completion_tokens = count_tokens(content, model)
-                usage = {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens,
-                    "estimated": True,  # Flag indicating this was estimated
-                }
-                logger.debug(
-                    "Estimated token usage: %d prompt + %d completion = %d total",
-                    prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
-                )
-            
-            # Add model info to result for tracking
-            return {
-                "content": content, 
-                "usage": usage,
-                "model": model,
-                "deployment": deployment,
-            }
-
-        except Exception as exc:  # noqa: BLE001
-            last_err = exc
-            logger.warning(
-                "OpenAI chat_completion attempt %s failed: %s", attempt, str(exc)
-            )
-            if attempt < max_retries:
-                time.sleep(retry_backoff**attempt)
-
-    raise OpenAIClientError(f"OpenAI chat_completion failed after {max_retries} attempts: {last_err}")

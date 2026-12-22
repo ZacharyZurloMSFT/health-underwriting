@@ -96,7 +96,7 @@ export interface LLMOutputs {
   is_apple_health?: boolean;
   workflow_type?: 'apple_health' | 'admin' | 'end_user';
   source?: 'end_user' | 'admin' | string;
-  [key: string]: Record<string, SubsectionOutput | undefined> | boolean | string | undefined;
+  [key: string]: unknown;
 }
 
 // Risk Analysis types (separate from standard LLM outputs)
@@ -129,6 +129,7 @@ export interface PremiumRecommendation {
 }
 
 export interface RiskAnalysisResult {
+  disposition?: 'request_information';
   overall_risk_level: string;
   overall_rationale: string;
   findings: RiskFinding[];
@@ -164,6 +165,18 @@ export interface ApplicationMetadata {
   confidence_summary?: ConfidenceSummary;
   analyzer_id_used?: string;
   risk_analysis?: RiskAnalysis;
+  draft_fingerprint?: string | null;
+  evidence_gate?: { blocked: boolean; missing: string[] } | null;
+  consent_source?: { filename: string; page_number: number } | null;
+  review_history?: {
+    draft_id: string;
+    disposition: string;
+    rationale: string;
+    reviewed_at: string;
+  }[];
+  agent_execution?: {
+    orchestrator_output?: import('./agentTypes').OrchestratorOutput;
+  };
   // Background processing status
   processing_status?: 'extracting' | 'analyzing' | 'error' | null;
   processing_error?: string | null;

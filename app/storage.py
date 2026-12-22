@@ -97,6 +97,7 @@ class ApplicationMetadata:
     status: str
     files: List[StoredFile]
     persona: Optional[str] = None  # Persona this application belongs to
+    owner_object_id: Optional[str] = None
     document_markdown: Optional[str] = None
     markdown_pages: Optional[List[Dict[str, Any]]] = None
     cu_raw_result_path: Optional[str] = None
@@ -117,6 +118,11 @@ class ApplicationMetadata:
     # Background processing status tracking
     processing_status: Optional[str] = None  # idle, extracting, analyzing, error
     processing_error: Optional[str] = None  # Error message if processing failed
+    processing_job_id: Optional[str] = None
+    extracted_job_id: Optional[str] = None
+    completed_job_id: Optional[str] = None
+    underwriting_consent: Optional[Dict[str, Any]] = None
+    review_history: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # =============================================================================
@@ -261,6 +267,7 @@ def _dict_to_metadata(data: Dict[str, Any]) -> ApplicationMetadata:
         status=data.get("status", "unknown"),
         files=files,
         persona=data.get("persona"),
+        owner_object_id=data.get("owner_object_id"),
         document_markdown=data.get("document_markdown"),
         markdown_pages=data.get("markdown_pages"),
         cu_raw_result_path=data.get("cu_raw_result_path"),
@@ -268,10 +275,19 @@ def _dict_to_metadata(data: Dict[str, Any]) -> ApplicationMetadata:
         extracted_fields=data.get("extracted_fields"),
         confidence_summary=data.get("confidence_summary"),
         analyzer_id_used=data.get("analyzer_id_used"),
+        processing_mode=data.get("processing_mode"),
+        condensed_context=data.get("condensed_context"),
+        document_stats=data.get("document_stats"),
+        batch_summaries=data.get("batch_summaries"),
         risk_analysis=data.get("risk_analysis"),
         agent_execution=data.get("agent_execution"),  # Multi-agent workflow output
         processing_status=data.get("processing_status"),
         processing_error=data.get("processing_error"),
+        processing_job_id=data.get("processing_job_id"),
+        extracted_job_id=data.get("extracted_job_id"),
+        completed_job_id=data.get("completed_job_id"),
+        underwriting_consent=data.get("underwriting_consent"),
+        review_history=data.get("review_history") or [],
     )
 
 
@@ -323,10 +339,11 @@ def _build_app_summary(data: Dict[str, Any]) -> Dict[str, Any]:
         "id": data.get("id"),
         "created_at": data.get("created_at"),
         "external_reference": data.get("external_reference"),
+        "owner_object_id": data.get("owner_object_id"),
         "status": data.get("status", "unknown"),
         "persona": app_persona,
         "processing_status": data.get("processing_status"),
-        "summary_title": data.get("llm_outputs", {})
+        "summary_title": (data.get("llm_outputs") or {})
         .get("application_summary", {})
         .get("customer_profile", {})
         .get("summary", "")
@@ -437,6 +454,7 @@ def new_metadata(
     files: List[StoredFile],
     external_reference: Optional[str] = None,
     persona: Optional[str] = None,
+    owner_object_id: Optional[str] = None,
 ) -> ApplicationMetadata:
     created_at = datetime.utcnow().isoformat() + "Z"
     md = ApplicationMetadata(
@@ -446,6 +464,7 @@ def new_metadata(
         status="pending",
         files=files,
         persona=persona,
+        owner_object_id=owner_object_id,
         document_markdown=None,
         markdown_pages=None,
         cu_raw_result_path=None,

@@ -19,7 +19,7 @@ export default function PatientSummary({ application, onPolicyClick }: PatientSu
   // Get summary from LLM outputs
   const customerProfile = application.llm_outputs?.application_summary?.customer_profile?.parsed as any;
   let summary = customerProfile?.summary || customerProfile?.medical_summary || null;
-  const riskAssessment = customerProfile?.risk_assessment || null;
+  const riskAssessment = application.evidence_gate?.blocked ? null : customerProfile?.risk_assessment || null;
   const policyCitations: PolicyCitation[] = customerProfile?.policy_citations || [];
   const underwritingAction = customerProfile?.underwriting_action || null;
 

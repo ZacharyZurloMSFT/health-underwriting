@@ -92,7 +92,76 @@ export default function PolicySummaryPanel({
   const [error, setError] = useState<string | null>(null);
   const [agentProgress, setAgentProgress] = useState<AgentProgressEvent[]>([]);
   const [showAgentInsights, setShowAgentInsights] = useState(false);
+  const [disposition, setDisposition] = useState('request_information');
+  const [rationale, setRationale] = useState('');
+  const [recordingReview, setRecordingReview] = useState(false);
+  const [reviewMessage, setReviewMessage] = useState('');
+  const [consentFilename, setConsentFilename] = useState('');
+  const [consentPage, setConsentPage] = useState(1);
+  const [consentConfirmed, setConsentConfirmed] = useState(false);
+  const [recordingConsent, setRecordingConsent] = useState(false);
+  const [consentMessage, setConsentMessage] = useState('');
   const eventSourceRef = useRef<EventSource | null>(null);
+  const held = application.evidence_gate?.blocked === true;
+  const missingEvidence = application.evidence_gate?.missing ?? [];
+  const consentFile = application.files.some(file => file.filename === consentFilename)
+    ? consentFilename : application.files[0]?.filename;
+
+  async function recordConsent() {
+    if (!consentConfirmed || !consentFile || !Number.isInteger(consentPage) || consentPage < 1 || consentPage > 2000) return;
+    setRecordingConsent(true);
+    setConsentMessage('');
+    try {
+      const response = await fetch(`/api/applications/${encodeURIComponent(application.id)}/verified-consent`, {
+        method: 'PUT',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          filename: consentFile,
+          page_number: consentPage,
+          affirmative_consent_reviewed: true,
+        }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(typeof body?.detail === 'string' ? body.detail : 'Could not record consent verification.');
+      }
+      setConsentConfirmed(false);
+      setConsentMessage('Consent verification recorded.');
+      onRiskAnalysisComplete?.();
+    } catch (e) {
+      setConsentMessage(e instanceof Error ? e.message : 'Could not record consent verification.');
+    } finally {
+      setRecordingConsent(false);
+    }
+  }
+
+  async function recordReview() {
+    if (!application.draft_fingerprint || !rationale.trim()) return;
+    setRecordingReview(true);
+    setReviewMessage('');
+    try {
+      const response = await fetch(`/api/applications/${encodeURIComponent(application.id)}/review`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          draft_id: application.draft_fingerprint,
+          disposition: held ? 'request_information' : disposition,
+          rationale,
+        }),
+      });
+      if (!response.ok) {
+        const body = await response.json();
+        throw new Error(body.detail || 'Unable to record the review');
+      }
+      setReviewMessage('Review recorded. No customer communication was sent.');
+      setRationale('');
+      onRiskAnalysisComplete?.();
+    } catch (e) {
+      setReviewMessage(e instanceof Error ? e.message : 'Unable to record the review');
+    } finally {
+      setRecordingReview(false);
+    }
+  }
 
   const riskAnalysis = application.risk_analysis?.parsed;
   const hasRiskAnalysis = !!riskAnalysis;
@@ -128,7 +197,7 @@ export default function PolicySummaryPanel({
 
     // Use the streaming endpoint with SSE for real-time progress
     // Connect directly to backend (port 8000) to avoid Next.js proxy buffering SSE events
-    const url = `http://localhost:8000/api/applications/${application.id}/risk-analysis-stream`;
+    const url = `/api/applications/${application.id}/risk-analysis-stream`;
     
     console.log('[SSE] Connecting to:', url);
     const eventSource = new EventSource(url);
@@ -299,8 +368,8 @@ export default function PolicySummaryPanel({
     );
     
     // Check both 'output' and 'actual_outputs' since the API may use either
-    const recordOutput = ahRecord?.output || ahRecord?.actual_outputs;
-    if (!recordOutput?.sub_scores) return [];
+    const recordOutput = ahRecord?.actual_outputs;
+    if (!Array.isArray(recordOutput?.sub_scores)) return [];
     return recordOutput.sub_scores;
   })();
 
@@ -321,11 +390,11 @@ export default function PolicySummaryPanel({
                 </h2>
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-600 border border-indigo-100">
                   <Sparkles className="w-3 h-3" />
-                  AI Analysis
+                  Draft for human review
                 </span>
               </div>
               <div className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium ${riskInfo.bgColor} ${riskInfo.textColor} border ${riskInfo.borderColor}`}>
-                {riskAnalysis.overall_risk_level || 'Unknown'}
+                {held ? 'Request more information' : riskAnalysis.overall_risk_level || 'Unknown'}
               </div>
             </div>
           </div>
@@ -340,6 +409,68 @@ export default function PolicySummaryPanel({
           </div>
         </div>
       </div>
+
+      {held && (
+        <section className="space-y-3 border-b border-amber-200 bg-amber-50 px-6 py-4">
+          <h3 className="text-sm font-semibold text-amber-950">Required evidence is missing or unverified</h3>
+          <ul className="list-disc pl-5 text-sm text-amber-950">
+            {missingEvidence.map(item => <li key={item}>{item}</li>)}
+          </ul>
+          {consentFile && missingEvidence.includes('Verified applicant consent') && (
+            <details className="space-y-2 rounded border border-amber-200 p-3 text-sm">
+              <summary className="cursor-pointer font-medium">Record verified consent from a source page</summary>
+              <label className="block">
+                Consent document
+                <select className="ml-2 rounded border p-1" value={consentFile} onChange={e => {
+                  setConsentFilename(e.target.value);
+                  setConsentConfirmed(false);
+                }}>
+                  {application.files.map(file => <option key={file.filename}>{file.filename}</option>)}
+                </select>
+              </label>
+              <label className="block">
+                Consent page number
+                <input className="ml-2 w-20 rounded border p-1" type="number" min={1} max={2000} value={consentPage}
+                  onChange={e => { setConsentPage(Number(e.target.value)); setConsentConfirmed(false); }} />
+              </label>
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={consentConfirmed} onChange={e => setConsentConfirmed(e.target.checked)} />
+                I reviewed this page and verified that it contains affirmative applicant consent.
+              </label>
+              <button type="button" onClick={recordConsent} disabled={!consentConfirmed || recordingConsent}
+                className="rounded bg-slate-900 px-3 py-2 text-sm text-white disabled:opacity-50">
+                {recordingConsent ? 'Recording…' : 'Record verified consent'}
+              </button>
+              {consentMessage && <p role="status">{consentMessage}</p>}
+            </details>
+          )}
+        </section>
+      )}
+
+      {application.draft_fingerprint && !isRunningAnalysis && (
+        <section className="space-y-3 border-b border-slate-200 px-6 py-4">
+          <h3 className="text-sm font-semibold text-slate-900">Record a reviewer disposition</h3>
+          <p className="text-xs text-slate-600">This records your review. It does not issue coverage or send a message.</p>
+          <label className="block text-sm">
+            Disposition
+            <select className="ml-2 rounded border p-1" value={held ? 'request_information' : disposition} onChange={e => setDisposition(e.target.value)}>
+              <option value="request_information">Request more information</option>
+              {!held && <option value="approve_draft">Approve draft</option>}
+              {!held && <option value="decline_draft">Decline draft</option>}
+            </select>
+          </label>
+          <label className="block text-sm">
+            Rationale
+            <textarea className="mt-1 block w-full rounded border p-2" rows={2} maxLength={1000}
+              value={rationale} onChange={e => setRationale(e.target.value)} />
+          </label>
+          <button type="button" onClick={recordReview} disabled={recordingReview || !rationale.trim()}
+            className="rounded bg-slate-900 px-3 py-2 text-sm text-white disabled:opacity-50">
+            {recordingReview ? 'Recording…' : 'Record review'}
+          </button>
+          {reviewMessage && <p role="status" className="text-sm text-slate-700">{reviewMessage}</p>}
+        </section>
+      )}
 
       {/* Show streaming progress when re-running analysis */}
       {isRunningAnalysis ? (
@@ -387,7 +518,7 @@ export default function PolicySummaryPanel({
           )}
 
           {/* Premium Recommendation */}
-          {premium && (
+          {premium && !held && (
         <div className="px-6 py-4 border-b border-slate-100 bg-slate-50">
           <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">
             Premium Recommendation

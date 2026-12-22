@@ -2964,7 +2964,7 @@ PERSONA_CONFIGS: Dict[PersonaType, PersonaConfig] = {
         color="#6366f1",  # Indigo
         field_schema=UNDERWRITING_FIELD_SCHEMA,
         default_prompts=UNDERWRITING_DEFAULT_PROMPTS,
-        custom_analyzer_id="underwritingAnalyzer",
+        custom_analyzer_id="underwritingEvidenceV1",
         enabled=True,
     ),
     PersonaType.LIFE_HEALTH_CLAIMS: PersonaConfig(
@@ -2975,7 +2975,7 @@ PERSONA_CONFIGS: Dict[PersonaType, PersonaConfig] = {
         color="#0891b2",  # Cyan
         field_schema=LIFE_HEALTH_CLAIMS_FIELD_SCHEMA,
         default_prompts=LIFE_HEALTH_CLAIMS_DEFAULT_PROMPTS,
-        custom_analyzer_id="lifeHealthClaimsAnalyzer",
+        custom_analyzer_id="lifeHealthClaimsEvidenceV1",
         enabled=True,
     ),
     PersonaType.AUTOMOTIVE_CLAIMS: PersonaConfig(

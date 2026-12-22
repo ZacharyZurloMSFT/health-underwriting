@@ -50,6 +50,7 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<ViewType>('overview');
+  const [sourcePagesError, setSourcePagesError] = useState(false);
   const [isPolicyReportOpen, setIsPolicyReportOpen] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
   const { currentPersona, personaConfig } = usePersona();
@@ -169,7 +170,11 @@ export default function Home() {
           headers: { 'Cache-Control': 'no-cache' },
         });
         if (!response.ok) {
-          setError('Failed to load applications');
+          setError(
+            response.status === 401 ? 'Your session could not be verified. Sign in again to continue.' :
+            response.status === 403 ? 'Your account does not have access to the insurance workbench.' :
+            'Failed to load applications. Try again in a moment.'
+          );
           setApplications([]);
           setLoading(false);
           return;
@@ -195,7 +200,7 @@ export default function Home() {
       }
     } catch (err) {
       console.error('Failed to load applications:', err);
-      setError('Failed to connect to API server');
+      setError('Could not connect to the workbench. Try again in a moment.');
       setApplications([]);
       setLoading(false);
     }
@@ -205,6 +210,31 @@ export default function Home() {
   useEffect(() => {
     fetchApplications();
   }, [fetchApplications]);
+
+  const sourceAppId = selectedApp?.id;
+  const sourcePagesLoaded = Array.isArray(selectedApp?.markdown_pages);
+  useEffect(() => {
+    if (activeView !== 'source' || !sourceAppId || sourcePagesLoaded) return;
+    const controller = new AbortController();
+    async function loadSourcePages(appId: string) {
+      try {
+        const response = await fetch(`/api/applications/${encodeURIComponent(appId)}`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`Source pages request failed: ${response.status}`);
+        const details: ApplicationMetadata = await response.json();
+        if (controller.signal.aborted) return;
+        const pages = details.markdown_pages ?? [];
+        const cached = appCacheRef.current[appId];
+        if (cached) appCacheRef.current[appId] = { ...cached, markdown_pages: pages };
+        setSelectedApp(current => current?.id === appId ? { ...current, markdown_pages: pages } : current);
+      } catch {
+        if (!controller.signal.aborted) setSourcePagesError(true);
+      }
+    }
+    void loadSourcePages(sourceAppId);
+    return () => controller.abort();
+  }, [activeView, sourceAppId, sourcePagesLoaded]);
 
   const renderMainContent = () => {
     if (!selectedApp) return null;
@@ -233,7 +263,9 @@ export default function Home() {
       case 'source':
         return (
           <div className="flex-1 overflow-auto p-6 h-full">
-            <SourcePagesPanel pages={selectedApp.markdown_pages || []} />
+            {sourcePagesError ? <p role="alert">Could not load source pages. Select another view and try again.</p>
+              : sourcePagesLoaded ? <SourcePagesPanel pages={selectedApp.markdown_pages || []} />
+              : <LoadingSpinner />}
           </div>
         );
       case 'overview':
@@ -629,7 +661,10 @@ export default function Home() {
           selectedApp={selectedApp || undefined}
           activeView={activeView}
           onSelectApp={loadApplication}
-          onChangeView={setActiveView}
+          onChangeView={view => {
+            setSourcePagesError(false);
+            setActiveView(view);
+          }}
           isApplicantMode={isApplicantMode}
         />
       )}
@@ -647,9 +682,11 @@ export default function Home() {
           <div className="flex-1 flex items-center justify-center">
             <div className="text-center">
               <p className="text-rose-500 mb-2">{error}</p>
-              <p className="text-slate-500 text-sm">
-                Make sure the API server is running on port 8000
-              </p>
+              {error.startsWith('Your session') && (
+                <a href="/.auth/login/aad?post_login_redirect_uri=%2F" className="block text-sm text-indigo-700 underline">
+                  Sign in again
+                </a>
+              )}
               <button
                 onClick={() => fetchApplications(true)}
                 className="mt-4 px-4 py-2 bg-indigo-500 text-white rounded-lg hover:bg-indigo-600 transition-colors"

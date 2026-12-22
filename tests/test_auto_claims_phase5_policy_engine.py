@@ -57,7 +57,7 @@ from app.claims.engine import (
 @pytest.fixture
 def policy_json_path():
     """Return path to the automotive claims policies JSON."""
-    return Path("data/automotive-claims-policies.json")
+    return Path(__file__).with_name("fixtures") / "automotive-claims-policies.json"
 
 
 @pytest.fixture
@@ -782,7 +782,7 @@ class TestAssessmentPersistence:
 
         repo = ClaimsMediaRepository(pool=pool)
         result = await repo.update_adjuster_decision(
-            application_id="test-app-001",
+            claim_id="test-app-001",
             decision="approve",
             notes="Approved as submitted",
         )

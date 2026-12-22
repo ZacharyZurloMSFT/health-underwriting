@@ -25,7 +25,7 @@ from datetime import date, timedelta
 from typing import List, Optional
 from pydantic import Field
 
-from data.mock.schemas import (
+from .schemas import (
     HealthMetrics,
     QualityFlag,
     DataQualityLevel,

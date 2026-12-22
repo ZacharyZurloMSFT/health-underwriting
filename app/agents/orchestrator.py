@@ -152,7 +152,7 @@ class AgentProgress:
 # Type alias for progress callback
 ProgressCallback = Callable[[AgentProgress], None]
 
-from data.mock.schemas import (
+from .schemas import (
     DecisionStatus,
     HealthMetrics,
     PatientProfile,
@@ -161,7 +161,7 @@ from data.mock.schemas import (
     RiskLevel,
     UnderwritingDecision,
 )
-from data.mock.fixtures import (
+from .fixtures import (
     get_patient_by_id,
     get_healthy_patient_metrics,
     get_moderate_risk_metrics,
@@ -224,7 +224,7 @@ class AgentExecutionRecord(AgentInput):
     """Record of a single agent execution in the workflow."""
     
     agent_id: str = Field(..., description="ID of the agent")
-    step_number: int = Field(..., description="Execution order (1-7)")
+    step_number: int = Field(..., description="Execution order within the workflow")
     execution_id: str = Field(..., description="Unique execution ID")
     timestamp: datetime = Field(..., description="When agent completed")
     execution_time_ms: float = Field(..., description="Execution time in ms")
@@ -645,8 +645,6 @@ class OrchestratorAgent:
     # Map local agent IDs to Foundry agent names
     FOUNDRY_AGENT_NAMES = {
         "HealthDataAnalysisAgent": "health_data_analysis",
-        "PolicyRiskAgent": "policy_risk_analysis",
-        "AppleHealthRiskAgent": "apple_health_risk",
         "CommunicationAgent": "communication",
     }
     
@@ -1541,18 +1539,18 @@ class OrchestratorAgent:
         input_data = {
             "health_metrics": health_metrics.model_dump(),
             "patient_profile": patient_profile.model_dump(),
-            # Explicit biometrics for tool calls
-            "biometrics": {
+        }
+        if self._use_foundry:
+            input_data["biometrics"] = {
                 "age": age,
                 "height_cm": height_cm,
                 "weight_kg": weight_kg,
             }
-        }
         
         tools_used = []
         
         if self._use_foundry:
-            # Use Azure AI Foundry agent with function tools, fall back to local on failure
+            # This path uses the deployed evidence agent; do not silently downgrade it.
             try:
                 prompt = f"""Analyze the provided health metrics and patient profile to identify risk indicators.
 
@@ -1602,10 +1600,8 @@ Return your response as JSON with this structure:
                     summary=parsed.get("summary", result.get("response", "Analysis completed via Foundry")),
                     execution_time_ms=result.get("execution_time_ms", 0),
                 )
-            except Exception as e:
-                self.logger.warning("Foundry agent for HealthDataAnalysisAgent failed: %s. Falling back to local agent.", e)
-                output = await self._health_data_agent.run(input_data)
-                tools_used = ["local-health-analyzer"]
+            except Exception:
+                raise AgentExecutionError("HealthDataAnalysisAgent", "Hosted evidence analysis failed") from None
         else:
             # Use local deterministic agent
             output = await self._health_data_agent.run(input_data)
@@ -1703,7 +1699,7 @@ Return JSON:
                 )
                 parsed = result.get("parsed") or {}
                 
-                from data.mock.schemas import DataQualityLevel, QualityFlag
+                from .schemas import DataQualityLevel, QualityFlag
                 quality_level_str = parsed.get("data_quality_level", "good").lower()
                 quality_level = DataQualityLevel(quality_level_str) if quality_level_str in ["poor", "fair", "good", "excellent"] else DataQualityLevel.GOOD
                 
@@ -1778,183 +1774,8 @@ Return JSON:
             "policy_rules": policy_rules.model_dump(),
         }
         
-        if self._use_foundry:
-            # Try to use Foundry agent if it exists (with function tools)
-            # Fall back to direct OpenAI if not deployed
-            import json as json_module
-            from app.openai_client import chat_completion
-            from app.config import load_settings
-            
-            # Format risk indicators for prompt
-            risk_indicators_text = "\n".join([
-                f"- {ri.indicator_name}: {ri.risk_level.value} risk (confidence: {ri.confidence:.0%}) - {ri.explanation}"
-                for ri in hda_output.risk_indicators
-            ])
-            
-            # Format policies for prompt (summary of key policies)
-            policies_summary = self._format_policies_for_prompt(underwriting_policies)
-            
-            prompt = f"""You are an expert insurance underwriter. Evaluate health risk indicators against the underwriting policy manual to make a final underwriting decision.
-
-Use your tools to evaluate the applicant:
-1. Call evaluate_policy_rules with the applicant details and risk level
-2. Call lookup_underwriting_guidelines for any concerning conditions
-3. Call calculate_risk_score to determine the final risk classification
-
-## RISK INDICATORS FROM HEALTH ANALYSIS
-
-{risk_indicators_text}
-
-## UNDERWRITING POLICY MANUAL (Key Policies)
-
-{policies_summary}
-
-## INSTRUCTIONS
-
-1. Use evaluate_policy_rules to check age limits, coverage limits, and pre-existing conditions
-2. For each medical condition, use lookup_underwriting_guidelines to get official guidance
-3. Use calculate_risk_score to determine the final risk class and premium multiplier
-4. Make a final DECISION based on:
-   - risk_level "decline" → decision = "declined"
-   - premium_adjustment_percentage > 100% → decision = "referred" (needs manual review)
-   - premium_adjustment_percentage > 0% → decision = "approved_with_adjustment"
-   - otherwise → decision = "approved"
-
-Return your final assessment as JSON:
-{{
-  "risk_level": "low" | "moderate" | "high" | "very_high" | "decline",
-  "risk_delta_score": <integer 0-100>,
-  "premium_adjustment_percentage": <number>,
-  "approved": true | false,
-  "decision": "approved" | "approved_with_adjustment" | "declined" | "referred",
-  "referral_required": true | false,
-  "triggered_rules": ["policy_id-criteria_id", ...],
-  "rule_evaluations": [
-    {{"indicator": "...", "policy_id": "...", "criteria_id": "...", "action": "...", "contribution": "+X%"}}
-  ],
-  "rationale": "2-3 sentence explanation citing the specific policies that led to this decision"
-}}"""
-
-            # Try Foundry agent first if available
-            foundry_name = self.FOUNDRY_AGENT_NAMES.get("PolicyRiskAgent")
-            use_foundry_agent = False
-            
-            if foundry_name:
-                try:
-                    result = await self._invoke_foundry_agent(
-                        "PolicyRiskAgent",
-                        prompt,
-                        input_data,
-                        execution_context=context,
-                        step_number=3,
-                    )
-                    use_foundry_agent = True
-                    parsed = result.get("parsed") or {}
-                    execution_time_ms = result.get("execution_time_ms", 0)
-                    tools_used_from_foundry = result.get("tools_used", [])
-                except Exception as e:
-                    self.logger.warning("Foundry agent for PolicyRiskAgent not available: %s. Using direct OpenAI.", e)
-                    use_foundry_agent = False
-            
-            if not use_foundry_agent:
-                # Fall back to direct OpenAI
-                settings = load_settings()
-                start_time = datetime.now(timezone.utc)
-                
-                messages = [
-                    {"role": "system", "content": "You are an expert insurance underwriter. Return responses as valid JSON only."},
-                    {"role": "user", "content": prompt}
-                ]
-                
-                response = chat_completion(
-                    settings=settings.openai,
-                    messages=messages,
-                    temperature=0.3,
-                    max_tokens=2000,
-                )
-                
-                execution_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
-                response_text = response.get("content", "{}")
-                
-                try:
-                    parsed = json_module.loads(response_text)
-                except json_module.JSONDecodeError:
-                    self.logger.warning("Failed to parse PolicyRiskAgent response as JSON")
-                    parsed = {}
-                
-                tools_used_from_foundry = []  # Direct call, no Foundry tools
-            
-            from data.mock.schemas import PremiumAdjustment
-            risk_level = RiskLevel(parsed.get("risk_level", "moderate").lower())
-            
-            # Calculate premium values with safe parsing
-            base_premium = 1200.00  # Default base premium
-            adjustment_val = parsed.get("premium_adjustment_percentage", 25)
-            # Handle None or invalid values
-            try:
-                adjustment_pct = float(adjustment_val) if adjustment_val is not None else 25.0
-            except (TypeError, ValueError):
-                adjustment_pct = 25.0
-            adjusted_premium = base_premium * (1 + adjustment_pct / 100)
-            
-            # Parse decision fields
-            approved = parsed.get("approved", risk_level != RiskLevel.DECLINE)
-            decision = parsed.get("decision", "approved")
-            if not decision or decision not in ["approved", "approved_with_adjustment", "declined", "referred"]:
-                # Derive decision from risk level and adjustment
-                if risk_level == RiskLevel.DECLINE:
-                    decision = "declined"
-                    approved = False
-                elif adjustment_pct > 100:
-                    decision = "referred"
-                elif adjustment_pct > 0:
-                    decision = "approved_with_adjustment"
-                else:
-                    decision = "approved"
-            referral_required = parsed.get("referral_required", decision == "referred")
-            rationale = parsed.get("rationale", f"Risk level {risk_level.value} based on policy evaluation")
-            
-            output = PolicyRiskOutput(
-                agent_id="PolicyRiskAgent",
-                risk_level=risk_level,
-                premium_adjustment_recommendation=PremiumAdjustment(
-                    base_premium_annual=base_premium,
-                    adjustment_percentage=adjustment_pct,
-                    adjusted_premium_annual=adjusted_premium,
-                    adjustment_factors={"ai_policy_analysis": adjustment_pct},
-                    triggered_rule_ids=parsed.get("triggered_rules", []),
-                ),
-                triggered_rules=parsed.get("triggered_rules", []),
-                # Convert rule_evaluations dicts to strings for the log
-                rule_evaluation_log=[
-                    f"{eval_item.get('indicator', 'Unknown')}: {eval_item.get('policy_id', 'N/A')} - {eval_item.get('action', 'N/A')} ({eval_item.get('contribution', 'N/A')})"
-                    if isinstance(eval_item, dict) else str(eval_item)
-                    for eval_item in parsed.get("rule_evaluations", [])
-                ] or [f"AI analyzed {len(hda_output.risk_indicators)} risk indicators against policy manual"],
-                approved=approved,
-                decision=decision,
-                rationale=rationale,
-                referral_required=referral_required,
-                execution_time_ms=execution_time_ms,
-            )
-            
-            # Store decision values in context for CommunicationAgent
-            context._outputs["_risk_level"] = risk_level.value
-            context._outputs["_premium_adjustment_pct"] = adjustment_pct
-            context._outputs["_base_premium"] = base_premium
-            context._outputs["_adjusted_premium"] = adjusted_premium
-            context._outputs["_triggered_rules"] = parsed.get("triggered_rules", [])
-            context._outputs["_referral_required"] = referral_required
-            context._outputs["_approved"] = approved
-            context._outputs["_decision"] = decision
-            
-            # Track actual tools used
-            tools_used_for_tracking = tools_used_from_foundry if tools_used_from_foundry else [
-                "evaluate_policy_rules", "lookup_underwriting_guidelines", "calculate_risk_score"
-            ]
-        else:
-            output = await self._policy_risk_agent.run(input_data)
-            tools_used_for_tracking = ["local-policy-analyzer"]
+        output = await self._policy_risk_agent.run(input_data)
+        tools_used_for_tracking = ["local-policy-analyzer"]
         
         # Capture actual inputs for transparency
         actual_inputs = {
@@ -2048,179 +1869,16 @@ Criteria:"""
             "patient_profile": patient_profile.model_dump() if patient_profile else {},
         }
         
-        if self._use_foundry:
-            # Use Foundry or OpenAI for Apple Health risk scoring
-            import json as json_module
-            from app.openai_client import chat_completion
-            from app.config import load_settings
+        output = await self._apple_health_risk_agent.run(input_data)
+        tools_used_for_tracking = ["local-hkrs-calculator"]
             
-            # Format health metrics for prompt
-            metrics_summary = self._format_apple_health_metrics_for_prompt(health_metrics)
-            
-            # Format policies for prompt
-            policies_summary = self._format_apple_health_policies_for_prompt(apple_health_policies)
-            
-            prompt = f"""You are an Apple Health underwriting specialist. Calculate the HealthKit Risk Score (HKRS) for this applicant.
-
-## APPLICANT PROFILE
-Age: {patient_profile.demographics.age if patient_profile.demographics else 'Unknown'}
-Gender: {patient_profile.demographics.biological_sex if patient_profile.demographics else 'Unknown'}
-
-## APPLE HEALTH METRICS
-{metrics_summary}
-
-## HKRS SCORING RULES
-{policies_summary}
-
-## INSTRUCTIONS
-1. Calculate each sub-score based on the metrics:
-   - Activity Score (25%): Steps/day >8000=25pts, 6000-7999=18pts, 4000-5999=10pts, <4000=0pts
-   - VO2 Max Score (20%): ≥75th percentile=20pts, 50-74th=15pts, 25-49th=8pts, <25th=0pts
-   - Heart Health Score (20%): Resting HR 50-70=10pts + HRV ≥60th percentile=10pts
-   - Sleep Health Score (15%): 7-8 hours=10pts + consistency ≤1hr variance=5pts
-   - Body Composition Score (10%): Stable/improving BMI=10pts, mild increase=5pts
-   - Mobility Score (10%): Walking speed ≥60th percentile=5pts + normal steadiness=5pts
-
-2. Apply Age Adjustment Factor (AAF):
-   - 18-34: 1.00
-   - 35-44: 0.98
-   - 45-54: 0.95
-   - 55-64: 0.92
-   - 65+: 0.88
-
-3. Calculate HKRS = (Sum of weighted scores) × AAF
-
-4. Determine HKRS band:
-   - 85-100: Excellent (eligible for best class)
-   - 70-84: Very Good (may improve one class)
-   - 55-69: Standard Plus
-   - 40-54: Standard (no adjustment)
-   - <40: Substandard (manual review)
-
-Return JSON:
-{{
-  "hkrs": <score 0-100>,
-  "hkrs_band": "excellent" | "very_good" | "standard_plus" | "standard" | "substandard",
-  "age_adjustment_factor": <0.88-1.00>,
-  "sub_scores": {{
-    "activity": {{"score": X, "max": 25, "notes": "..."}},
-    "vo2_max": {{"score": X, "max": 20, "notes": "..."}},
-    "heart_health": {{"score": X, "max": 20, "notes": "..."}},
-    "sleep_health": {{"score": X, "max": 15, "notes": "..."}},
-    "body_composition": {{"score": X, "max": 10, "notes": "..."}},
-    "mobility": {{"score": X, "max": 10, "notes": "..."}}
-  }},
-  "approved": true,
-  "decision": "approved" | "approved_with_adjustment" | "referred",
-  "referral_required": true | false,
-  "risk_class_recommendation": "Preferred Plus" | "Preferred" | "Standard Plus" | "Standard" | "Substandard",
-  "top_positive_drivers": ["driver1", "driver2", "driver3"],
-  "improvement_suggestions": ["suggestion1", "suggestion2"],
-  "rationale": "2-3 sentence explanation of the HKRS score"
-}}"""
-
-            # Try Foundry agent first if available
-            foundry_name = self.FOUNDRY_AGENT_NAMES.get("AppleHealthRiskAgent")
-            use_foundry_agent = False
-            
-            if foundry_name:
-                try:
-                    result = await self._invoke_foundry_agent(
-                        "AppleHealthRiskAgent",
-                        prompt,
-                        input_data,
-                        execution_context=context,
-                        step_number=2,
-                    )
-                    use_foundry_agent = True
-                    parsed = result.get("parsed") or {}
-                    execution_time_ms = result.get("execution_time_ms", 0)
-                    tools_used_from_foundry = result.get("tools_used", [])
-                except Exception as e:
-                    self.logger.warning("Foundry agent for AppleHealthRiskAgent not available: %s. Using direct OpenAI.", e)
-                    use_foundry_agent = False
-            
-            if not use_foundry_agent:
-                # Fall back to direct OpenAI
-                settings = load_settings()
-                start_time = datetime.now(timezone.utc)
-                
-                messages = [
-                    {"role": "system", "content": "You are an Apple Health underwriting specialist. Return responses as valid JSON only."},
-                    {"role": "user", "content": prompt}
-                ]
-                
-                response = chat_completion(
-                    settings=settings.openai,
-                    messages=messages,
-                    temperature=0.3,
-                    max_tokens=2000,
-                )
-                
-                execution_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
-                response_text = response.get("content", "{}")
-                
-                try:
-                    parsed = json_module.loads(response_text)
-                except json_module.JSONDecodeError:
-                    self.logger.warning("Failed to parse AppleHealthRiskAgent response as JSON")
-                    parsed = {}
-                
-                tools_used_from_foundry = []
-            
-            # Build output from parsed response
-            from app.agents.apple_health_risk import HKRSBand, DataQuality, SubScoreDetail
-            
-            hkrs = parsed.get("hkrs", 60.0)
-            hkrs_band_str = parsed.get("hkrs_band", "standard")
-            hkrs_band = HKRSBand(hkrs_band_str) if hkrs_band_str in [b.value for b in HKRSBand] else HKRSBand.STANDARD
-            
-            output = AppleHealthRiskOutput(
-                agent_id="AppleHealthRiskAgent",
-                success=True,
-                hkrs=hkrs,
-                hkrs_band=hkrs_band,
-                hkrs_band_description=parsed.get("hkrs_band_description", f"HKRS {hkrs:.0f}"),
-                age_adjustment_factor=parsed.get("age_adjustment_factor", 1.0),
-                age_bracket=self._get_age_bracket(patient_profile.demographics.age if patient_profile.demographics else 35),
-                sub_scores=[],  # Simplified for Foundry response
-                raw_score_before_aaf=hkrs / parsed.get("age_adjustment_factor", 1.0),
-                data_quality=DataQuality.HIGH,
-                data_quality_score=85.0,
-                data_gaps=[],
-                risk_class_recommendation=parsed.get("risk_class_recommendation", "Standard"),
-                adjustment_action=parsed.get("adjustment_action", "standard_processing"),
-                approved=parsed.get("approved", True),
-                decision=parsed.get("decision", "approved"),
-                rationale=parsed.get("rationale", "HKRS calculated from Apple Health data"),
-                referral_required=parsed.get("referral_required", False),
-                top_positive_drivers=parsed.get("top_positive_drivers", []),
-                improvement_suggestions=parsed.get("improvement_suggestions", []),
-                summary_scorecard=f"Your HealthKit Risk Score is {hkrs:.0f}/100 ({hkrs_band.value.replace('_', ' ').title()}).",
-                execution_time_ms=execution_time_ms,
-            )
-            
-            # Store decision values in context for CommunicationAgent
-            context._outputs["_risk_level"] = hkrs_band.value
-            context._outputs["_hkrs"] = hkrs
-            context._outputs["_premium_adjustment_pct"] = 0  # HKRS doesn't directly set premium
-            context._outputs["_referral_required"] = parsed.get("referral_required", False)
-            context._outputs["_approved"] = parsed.get("approved", True)
-            context._outputs["_decision"] = parsed.get("decision", "approved")
-            
-            tools_used_for_tracking = tools_used_from_foundry if tools_used_from_foundry else ["hkrs-calculator"]
-        else:
-            # Use local agent
-            output = await self._apple_health_risk_agent.run(input_data)
-            tools_used_for_tracking = ["local-hkrs-calculator"]
-            
-            # Store decision values in context for CommunicationAgent
-            context._outputs["_risk_level"] = output.hkrs_band.value
-            context._outputs["_hkrs"] = output.hkrs
-            context._outputs["_premium_adjustment_pct"] = 0
-            context._outputs["_referral_required"] = output.referral_required
-            context._outputs["_approved"] = output.approved
-            context._outputs["_decision"] = output.decision
+        # Store decision values in context for CommunicationAgent
+        context._outputs["_risk_level"] = output.hkrs_band.value
+        context._outputs["_hkrs"] = output.hkrs
+        context._outputs["_premium_adjustment_pct"] = 0
+        context._outputs["_referral_required"] = output.referral_required
+        context._outputs["_approved"] = output.approved
+        context._outputs["_decision"] = output.decision
         
         # Capture actual inputs for transparency
         actual_inputs = {
@@ -2381,7 +2039,7 @@ Provide JSON:
             
             # Extract bias flags
             bias_flags_raw = parsed.get("bias_flags", [])
-            from data.mock.schemas import BiasFlag
+            from .schemas import BiasFlag
             bias_flags = []
             for i, flag in enumerate(bias_flags_raw):
                 if isinstance(flag, dict):
@@ -2675,7 +2333,7 @@ Return JSON:
                         "patient_profile": patient_profile.model_dump(mode='json'),
                     },
                     execution_context=context,
-                    step_number=6,
+                    step_number=3,
                 )
                 parsed = result.get("parsed") or {}
                 
@@ -2696,13 +2354,12 @@ Return JSON:
                     ]),
                     execution_time_ms=result.get("execution_time_ms", 0),
                 )
-            except Exception as e:
-                self.logger.warning("Foundry agent for CommunicationAgent failed: %s. Falling back to local agent.", e)
-                output = None  # Will trigger local fallback below
+            except Exception:
+                raise AgentExecutionError("CommunicationAgent", "Hosted communication draft failed") from None
         
         if output is None:
             # Build proper DecisionSummary with UnderwritingDecision for local agent
-            from data.mock.schemas import PremiumAdjustment, DataQualityLevel
+            from .schemas import PremiumAdjustment, DataQualityLevel
             
             # Map risk level string to enum
             risk_level_map = {
@@ -2759,7 +2416,7 @@ Return JSON:
         context.store_output(
             "CommunicationAgent", 
             output, 
-            step_number=4,
+            step_number=3,
             actual_inputs=actual_inputs,
             tools_invoked=tools_used
         )
@@ -3289,7 +2946,7 @@ Return JSON:
         For Apple Health apps, uses the structured health_metrics from llm_outputs.
         For traditional apps, simulates based on lifestyle factors.
         """
-        from data.mock.schemas import (
+        from .schemas import (
             ActivityMetrics, HeartRateMetrics, SleepMetrics, HealthTrends,
             FitnessMetrics, MobilityMetrics, ExerciseMetrics, BodyMetrics
         )
@@ -3517,7 +3174,7 @@ Return JSON:
     
     def _build_patient_profile_from_application(self, validated_input: OrchestratorInput) -> PatientProfile:
         """Build PatientProfile from real application data."""
-        from data.mock.schemas import PatientDemographics, MedicalHistory
+        from .schemas import PatientDemographics, MedicalHistory
         from datetime import date
         
         llm_outputs = validated_input.llm_outputs or {}
@@ -3696,7 +3353,7 @@ Return JSON:
         profile = get_patient_by_id(patient_id)
         if profile is None:
             # Create minimal profile for unknown patients
-            from data.mock.fixtures import get_sample_patient_profiles
+            from .fixtures import get_sample_patient_profiles
             profiles = get_sample_patient_profiles()
             if profiles:
                 return profiles[0]  # Return first profile as default

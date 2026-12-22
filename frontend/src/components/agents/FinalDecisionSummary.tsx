@@ -77,6 +77,7 @@ export default function FinalDecisionSummary({
               <h2 className="text-xl font-bold text-slate-900">
                 {formatDecisionStatus(final_decision.status)}
               </h2>
+              <p className="text-sm font-medium text-slate-700">Sample case. No coverage issued.</p>
               <p className="text-sm text-slate-600">
                 Patient: <span className={final_decision.patient_name ? "" : "font-mono"}>
                   {final_decision.patient_name || final_decision.patient_id}
@@ -287,8 +288,8 @@ function ComplianceFlag({
  */
 function formatDecisionStatus(status: DecisionStatus): string {
   const labels: Record<DecisionStatus, string> = {
-    approved: 'Application Approved',
-    approved_with_adjustment: 'Approved with Adjustment',
+    approved: 'Draft recommendation: approve',
+    approved_with_adjustment: 'Draft recommendation: approve with adjustment',
     referred: 'Referred for Review',
     declined: 'Manual Review Required',
     pending_info: 'Pending Information',

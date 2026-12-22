@@ -6,16 +6,18 @@ This provides REST API endpoints for the Next.js frontend.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
+from urllib.parse import quote
 
 import requests
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
 
 from app.config import load_settings, validate_settings
 from app.database.settings import DatabaseSettings
@@ -23,6 +25,7 @@ from app.database.pool import init_pool
 from app.storage import (
     list_applications,
     load_application,
+    load_file_content,
     new_metadata,
     save_uploaded_files,
     save_application_metadata,
@@ -41,6 +44,11 @@ from app.content_understanding_client import (
 from app.config import UNDERWRITING_FIELD_SCHEMA
 from app.personas import list_personas, get_persona_config, get_field_schema
 from app.utils import setup_logging
+from app.access import install_access_control
+from app.pilot_state import PilotState
+from app.jobs import enqueue, namespace as jobs_namespace, new_job
+from app.rag.foundry_iq import PolicyEvidence, PolicyRetrievalError, endpoint as iq_endpoint, retrieve_policies
+from app.underwriting_evidence import CONSENT_LABEL, assess_evidence, consent_page_fingerprint, current_draft, held_draft
 
 import time
 
@@ -61,31 +69,28 @@ app = FastAPI(
     version="0.3.0",
 )
 
-# Configure CORS for frontend access
-# In production, replace with your actual frontend domain(s)
-allowed_origins = [
-    "http://localhost:3000",  # Next.js dev server
-    "http://127.0.0.1:3000",
-]
-
-# Add Azure frontend URL from environment variable if configured
 import os
-azure_frontend_url = os.getenv("FRONTEND_URL")
-if azure_frontend_url:
-    allowed_origins.append(azure_frontend_url)
+install_access_control(app)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@app.get("/healthz", include_in_schema=False)
+async def liveness():
+    return {"status": "ok"}
+
+
+def automotive_claims_configured(settings) -> bool:
+    return settings.automotive_claims.enabled and settings.database.backend == "postgresql"
+
+
+def require_automotive_claims_backend():
+    if not automotive_claims_configured(load_settings()):
+        raise HTTPException(status_code=503, detail="Automotive Claims is not configured in this deployment.")
+
 
 # Include modular routers (lazy loading to avoid circular imports)
 try:
     from app.claims.api import router as claims_api_router
-    app.include_router(claims_api_router)
+    app.include_router(claims_api_router, dependencies=[Depends(require_automotive_claims_backend)])
     logger.info("Claims API router registered")
 except ImportError as e:
     logger.warning("Claims API router not available: %s", e)
@@ -139,37 +144,6 @@ async def startup_event():
         except Exception as e:
             logger.error("Failed to initialize database pool: %s", e)
             raise
-    
-    # Check and deploy agents to Azure AI Foundry (if enabled)
-    if settings.agent.enabled:
-        try:
-            from app.agents.foundry_service import ensure_agents_deployed, get_foundry_service
-            
-            service = get_foundry_service()
-            if service.is_foundry_enabled():
-                logger.info("Checking Azure AI Foundry agent deployments...")
-                status = await ensure_agents_deployed()
-                
-                deployed_count = sum(1 for s in status.values() if s.deployed)
-                total_count = len(status)
-                
-                if deployed_count == total_count:
-                    logger.info(f"All {deployed_count} Foundry agents deployed. PolicyRiskAgent runs via Azure OpenAI directly.")
-                else:
-                    logger.warning(
-                        f"Agent deployment: {deployed_count}/{total_count} agents deployed. "
-                        "Some agents may need manual deployment or Foundry may not be configured."
-                    )
-                    for agent_id, agent_status in status.items():
-                        if not agent_status.deployed:
-                            logger.warning(f"  - {agent_id}: {agent_status.error or 'Not deployed'}")
-            else:
-                logger.info(
-                    "Azure AI Foundry not configured (AZURE_AI_PROJECT_ENDPOINT not set). "
-                    "Agents will run locally with deterministic rules."
-                )
-        except Exception as e:
-            logger.warning(f"Agent deployment check failed: {e}. Continuing with local agent execution.")
     
     # Initialize Cosmos DB for agent observability (if configured)
     if settings.agent.enabled:
@@ -240,8 +214,18 @@ class Conversation(BaseModel):
     messages: List[ChatMessage]
 
 
+def draft_fingerprint(case_id: str, draft: dict | None) -> str | None:
+    if not draft:
+        return None
+    payload = json.dumps([case_id, draft], sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def application_to_dict(app_md: ApplicationMetadata) -> dict:
     """Convert ApplicationMetadata to JSON-serializable dict."""
+    gate = assess_evidence(app_md)
+    draft = current_draft(app_md, gate)
+    receipt = app_md.underwriting_consent or {}
     return {
         "id": app_md.id,
         "created_at": app_md.created_at,
@@ -249,7 +233,10 @@ def application_to_dict(app_md: ApplicationMetadata) -> dict:
         "status": app_md.status,
         "persona": app_md.persona,
         "files": [
-            {"filename": f.filename, "path": f.path, "url": f.url}
+            {
+                "filename": f.filename, "path": f.path,
+                "url": f"/api/applications/{quote(app_md.id, safe='')}/files/{quote(f.filename, safe='')}",
+            }
             for f in app_md.files
         ],
         "document_markdown": app_md.document_markdown,
@@ -259,8 +246,16 @@ def application_to_dict(app_md: ApplicationMetadata) -> dict:
         "extracted_fields": app_md.extracted_fields,
         "confidence_summary": app_md.confidence_summary,
         "analyzer_id_used": app_md.analyzer_id_used,
-        "risk_analysis": app_md.risk_analysis,
-        "agent_execution": app_md.agent_execution,  # Multi-agent workflow output for Agent Insights
+        "risk_analysis": draft,
+        "draft_fingerprint": draft_fingerprint(app_md.id, draft),
+        "evidence_gate": {"blocked": gate.blocked, "missing": list(gate.missing)}
+        if app_md.persona == "underwriting" else None,
+        "consent_source": {"filename": receipt.get("filename"), "page_number": receipt.get("page_number")}
+        if receipt.get("source") == "document_review" and CONSENT_LABEL not in gate.missing else None,
+        "review_history": app_md.review_history,
+        "agent_execution": app_md.agent_execution if draft and not (
+            app_md.persona == "underwriting" and gate.blocked
+        ) else None,
         "processing_status": app_md.processing_status,
         "processing_error": app_md.processing_error,
     }
@@ -435,6 +430,30 @@ PERSONA_CHAT_CONFIG = {
 }
 
 
+async def pilot_policy_context(persona: str) -> PolicyEvidence:
+    """Use only generic policy intents rather than forwarding case or chat data to Search."""
+    topic = {
+        "underwriting": "required fields missing evidence clarification and underwriting reviewer approval",
+        "life_health_claims": "missing evidence and human review before customer communication",
+        "automotive_claims": "missing evidence and human review before customer communication",
+    }.get(persona, "missing evidence human reviewer approval")
+    try:
+        return await retrieve_policies(topic)
+    except (ValueError, PolicyRetrievalError) as exc:
+        logger.warning("Foundry IQ policy retrieval failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Foundry IQ policy evidence is unavailable") from None
+
+
+def iq_metadata(evidence: PolicyEvidence) -> dict:
+    citations = evidence.citations()
+    return {
+        "enabled": True,
+        "source": "foundry_iq",
+        "chunks_retrieved": len(evidence.references),
+        "citations": citations,
+    }
+
+
 def get_chat_system_prompt(
     persona: str,
     policies_context: str,
@@ -607,7 +626,7 @@ def invalidate_app_list_cache(persona: Optional[str] = None) -> None:
 
 
 @app.get("/api/applications", response_model=List[ApplicationListItem])
-async def get_applications(persona: Optional[str] = None):
+async def get_applications(request: Request, persona: Optional[str] = None):
     """List all applications, optionally filtered by persona.
     
     Returns immediately with cached data when available. If cache is cold
@@ -657,7 +676,7 @@ async def get_applications(persona: Optional[str] = None):
                 summary_title=a.get("summary_title"),
                 processing_status=a.get("processing_status"),
             )
-            for a in apps
+            for a in apps if request.state.user.owns(a.get("owner_object_id"))
         ]
     except Exception as e:
         logger.error("Failed to list applications: %s", e, exc_info=True)
@@ -701,23 +720,18 @@ async def get_application(app_id: str, exclude: Optional[str] = None):
 
 @app.get("/api/applications/{app_id}/files/{filename:path}")
 async def get_application_file(app_id: str, filename: str):
-    """Serve a file from an application's files directory."""
+    """Serve a file registered on an authorized case, including private Blob files."""
     try:
         settings = load_settings()
-        app_dir = Path(settings.app.storage_root) / "applications" / app_id / "files"
-        file_path = app_dir / filename
-        
-        # Security: ensure the file is within the application directory
-        try:
-            file_path.resolve().relative_to(app_dir.resolve())
-        except ValueError:
-            raise HTTPException(status_code=403, detail="Access denied")
-        
-        if not file_path.exists():
+        case = await asyncio.to_thread(load_application, settings.app.storage_root, app_id)
+        stored = next((file for file in case.files if file.filename == filename), None) if case else None
+        if stored is None:
             raise HTTPException(status_code=404, detail="File not found")
-        
-        # Determine media type
-        suffix = file_path.suffix.lower()
+        body = await asyncio.to_thread(load_file_content, stored)
+        if body is None:
+            raise HTTPException(status_code=404, detail="File not found")
+
+        suffix = Path(stored.filename).suffix.lower()
         media_types = {
             ".pdf": "application/pdf",
             ".png": "image/png",
@@ -735,17 +749,14 @@ async def get_application_file(app_id: str, filename: str):
         }
         media_type = media_types.get(suffix, "application/octet-stream")
         
-        # For PDFs, allow inline viewing in iframes/object tags
-        headers = {}
-        if suffix == ".pdf":
-            headers["Content-Disposition"] = f"inline; filename=\"{filename}\""
-            headers["X-Content-Type-Options"] = "nosniff"
-        
-        return FileResponse(
-            path=str(file_path),
-            media_type=media_type,
-            filename=filename,
-            headers=headers if headers else None,
+        disposition = "inline" if suffix in media_types else "attachment"
+        return Response(
+            body, media_type=media_type,
+            headers={
+                "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(stored.filename, safe='')}",
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
         )
     except HTTPException:
         raise
@@ -756,6 +767,7 @@ async def get_application_file(app_id: str, filename: str):
 
 @app.post("/api/applications")
 async def create_application(
+    request: Request,
     files: List[UploadFile] = File(...),
     external_reference: Optional[str] = Form(None),
     persona: Optional[str] = Form(None),
@@ -770,9 +782,18 @@ async def create_application(
 
         # Read file contents asynchronously before passing to sync storage function
         file_data = []
+        if len(files) > 10:
+            raise HTTPException(status_code=413, detail="At most 10 documents per application")
+        bytes_remaining = 50 * 1024 * 1024
         for f in files:
-            content = await f.read()
-            file_data.append({"name": f.filename, "content": content})
+            filename = (f.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+            if not filename or filename in {".", ".."}:
+                raise HTTPException(status_code=400, detail="A file is missing a valid name")
+            content = await f.read(bytes_remaining + 1)
+            if len(content) > bytes_remaining:
+                raise HTTPException(status_code=413, detail="Application uploads are limited to 50 MiB")
+            bytes_remaining -= len(content)
+            file_data.append({"name": filename, "content": content})
 
         # Save uploaded files
         stored_files = save_uploaded_files(
@@ -789,6 +810,7 @@ async def create_application(
             stored_files,
             external_reference=external_reference,
             persona=persona or "underwriting",  # Default to underwriting for backward compat
+            owner_object_id=request.state.user.object_id,
         )
 
         logger.info("Created application %s with %d files for persona %s", app_id, len(files), persona)
@@ -800,6 +822,25 @@ async def create_application(
     except Exception as e:
         logger.error("Failed to create application: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+async def start_document_job(settings, case, action, sections=None):
+    if case.processing_status in {"extracting", "analyzing"}:
+        raise HTTPException(status_code=409, detail="This case already has a document job")
+    job = new_job(case.id, action, sections)
+    case.processing_status = "analyzing" if action == "analyze" else "extracting"
+    case.processing_error = None
+    case.processing_job_id = job.id
+    await asyncio.to_thread(save_application_metadata, settings.app.storage_root, case)
+    try:
+        await enqueue(job)
+    except Exception as exc:
+        logger.warning("Document job submission failed: %s", type(exc).__name__)
+        case.processing_status = "error"
+        case.processing_error = "Document queue unavailable"
+        await asyncio.to_thread(save_application_metadata, settings.app.storage_root, case)
+        raise HTTPException(status_code=503, detail="Document queue unavailable") from None
+    return {**application_to_dict(case), "job_id": job.id}
 
 
 @app.post("/api/applications/{app_id}/extract")
@@ -817,6 +858,8 @@ async def extract_content(app_id: str, background: bool = False):
         if not app_md:
             raise HTTPException(status_code=404, detail="Application not found")
 
+        if jobs_namespace():
+            return await start_document_job(settings, app_md, "extract")
         if background:
             # Check if already processing
             if app_md.processing_status in ("extracting", "analyzing"):
@@ -879,6 +922,9 @@ async def analyze_application(app_id: str, request: AnalyzeRequest = None, backg
             )
 
         sections_to_run = request.sections if request else None
+
+        if jobs_namespace():
+            return await start_document_job(settings, app_md, "analyze", sections_to_run)
 
         if background:
             # Check if already processing
@@ -943,6 +989,9 @@ async def process_application(app_id: str):
         if not app_md:
             raise HTTPException(status_code=404, detail="Application not found")
 
+        if jobs_namespace():
+            return await start_document_job(settings, app_md, "process")
+
         # Check if already processing
         if app_md.processing_status in ("extracting", "analyzing"):
             # Check if the task is actually running in THIS process
@@ -982,6 +1031,79 @@ async def process_application(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+class RecordReviewRequest(BaseModel):
+    draft_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    disposition: Literal["approve_draft", "request_information", "decline_draft"]
+    rationale: str = Field(min_length=1, max_length=1000)
+
+
+class ConfirmConsentRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    page_number: int = Field(ge=1, le=2000)
+    affirmative_consent_reviewed: Literal[True]
+
+
+@app.put("/api/applications/{app_id}/verified-consent")
+async def record_verified_consent(app_id: str, proof: ConfirmConsentRequest, request: Request):
+    root = load_settings().app.storage_root
+    case = await asyncio.to_thread(load_application, root, app_id)
+    if not case or case.persona != "underwriting":
+        raise HTTPException(status_code=404, detail="Underwriting application not found")
+    if case.processing_status in {"analyzing", "extracting"}:
+        raise HTTPException(status_code=409, detail="Wait for document processing before confirming consent.")
+    fingerprint = consent_page_fingerprint(case, proof.filename, proof.page_number)
+    if not fingerprint:
+        raise HTTPException(status_code=422, detail="Select an extracted source page from a document on this case.")
+    case.underwriting_consent = {
+        "source": "document_review",
+        "filename": proof.filename,
+        "page_number": proof.page_number,
+        "page_fingerprint": fingerprint,
+        "reviewer_id": request.state.user.object_id,
+        "verified_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await asyncio.to_thread(save_application_metadata, root, case)
+    return application_to_dict(case)
+
+
+@app.post("/api/applications/{app_id}/review")
+async def record_review(app_id: str, review: RecordReviewRequest, request: Request):
+    root = load_settings().app.storage_root
+    case = await asyncio.to_thread(load_application, root, app_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="Application not found")
+    gate = assess_evidence(case)
+    if case.persona == "underwriting" and gate.blocked and review.disposition != "request_information":
+        raise HTTPException(status_code=409, detail="Request more information until the required evidence is verified.")
+    if review.draft_id != draft_fingerprint(case.id, current_draft(case, gate)):
+        raise HTTPException(status_code=409, detail="The draft changed. Refresh before reviewing.")
+    if len(case.review_history) >= 50:
+        raise HTTPException(status_code=409, detail="The pilot review history limit has been reached")
+    rationale = review.rationale.strip()
+    if not rationale:
+        raise HTTPException(status_code=422, detail="A reviewer rationale is required")
+    event = {
+        "draft_id": review.draft_id,
+        "disposition": review.disposition,
+        "rationale": rationale,
+        "reviewed_at": datetime.now(timezone.utc).isoformat(),
+        "reviewer_id": request.state.user.object_id,
+    }
+    case.review_history.append(event)
+    await asyncio.to_thread(save_application_metadata, root, case)
+    return event
+
+
+async def persist_risk_draft(root: str, case_id: str, evidence_fingerprint: str, draft: dict, execution: dict | None):
+    latest = await asyncio.to_thread(load_application, root, case_id)
+    if not latest or assess_evidence(latest).fingerprint != evidence_fingerprint:
+        raise HTTPException(status_code=409, detail="Evidence changed during analysis. Refresh the case before rerunning.")
+    draft["evidence_fingerprint"] = evidence_fingerprint
+    latest.risk_analysis = draft
+    latest.agent_execution = execution
+    await asyncio.to_thread(save_application_metadata, root, latest)
+
+
 @app.post("/api/applications/{app_id}/risk-analysis")
 async def run_application_risk_analysis(app_id: str, use_demo: bool = False):
     """Run policy-based risk analysis on an already-analyzed application.
@@ -1009,17 +1131,18 @@ async def run_application_risk_analysis(app_id: str, use_demo: bool = False):
         if not app_md:
             raise HTTPException(status_code=404, detail="Application not found")
 
-        if not app_md.llm_outputs:
-            raise HTTPException(
-                status_code=400,
-                detail="No analysis outputs found. Run standard analysis first."
-            )
-        
         if app_md.persona != "underwriting":
             raise HTTPException(
                 status_code=400,
                 detail="Risk analysis is only available for underwriting applications."
             )
+
+        gate = assess_evidence(app_md)
+        if gate.blocked:
+            return {"application_id": app_id, "risk_analysis": held_draft(gate),
+                    "message": "Request more information", "execution_mode": "evidence_gate"}
+        if not app_md.llm_outputs:
+            raise HTTPException(status_code=400, detail="No analysis outputs found. Run standard analysis first.")
 
         # Check if agent execution is enabled
         agent_enabled = settings.agent.enabled
@@ -1069,16 +1192,10 @@ async def run_application_risk_analysis(app_id: str, use_demo: bool = False):
                 
                 # Convert agent output to legacy format for UI compatibility
                 risk_result = convert_agent_output_to_legacy_format(orchestrator_output, app_md)
-                
-                # Store the full orchestrator output for the Agent Insights page
-                app_md.agent_execution = {
+                await persist_risk_draft(settings.app.storage_root, app_id, gate.fingerprint, risk_result, {
                     "workflow_id": orchestrator_output.workflow_id,
-                    "orchestrator_output": orchestrator_output.model_dump(mode='json'),
-                }
-                
-                # Also store in the standard risk_analysis field
-                app_md.risk_analysis = risk_result
-                save_application_metadata(settings.app.storage_root, app_md)
+                    "orchestrator_output": orchestrator_output.model_dump(mode="json"),
+                })
                 
                 logger.info(
                     "Agent execution completed for %s - workflow_id=%s, agents=%d, time=%.2fms",
@@ -1096,6 +1213,8 @@ async def run_application_risk_analysis(app_id: str, use_demo: bool = False):
                     "workflow_id": orchestrator_output.workflow_id,
                 }
                 
+            except HTTPException:
+                raise
             except Exception as agent_err:
                 logger.error(
                     "Agent execution failed for %s: %s",
@@ -1112,8 +1231,9 @@ async def run_application_risk_analysis(app_id: str, use_demo: bool = False):
             logger.info("Executing legacy risk analysis for %s", app_id)
             
             risk_result = await asyncio.to_thread(
-                run_risk_analysis, settings, app_md
+                run_risk_analysis, settings, app_md, persist=False
             )
+            await persist_risk_draft(settings.app.storage_root, app_id, gate.fingerprint, risk_result, None)
             
             logger.info("Legacy risk analysis completed for application %s", app_id)
             return {
@@ -1162,14 +1282,20 @@ async def run_application_risk_analysis_stream(app_id: str, use_demo: bool = Fal
                 yield f"event: error\ndata: {json.dumps({'error': 'Application not found'})}\n\n"
                 return
             
-            if not app_md.llm_outputs:
-                yield f"event: error\ndata: {json.dumps({'error': 'No analysis outputs found. Run standard analysis first.'})}\n\n"
-                return
-            
             if app_md.persona != "underwriting":
                 yield f"event: error\ndata: {json.dumps({'error': 'Risk analysis is only available for underwriting applications.'})}\n\n"
                 return
-            
+
+            gate = assess_evidence(app_md)
+            if gate.blocked:
+                result = {"application_id": app_id, "risk_analysis": held_draft(gate),
+                          "execution_mode": "evidence_gate", "execution_records": []}
+                yield f"event: result\ndata: {json.dumps(result)}\n\n"
+                return
+            if not app_md.llm_outputs:
+                yield f"event: error\ndata: {json.dumps({'error': 'No analysis outputs found. Run standard analysis first.'})}\n\n"
+                return
+
             # Check if agent execution is enabled
             agent_enabled = settings.agent.enabled
             if not agent_enabled:
@@ -1204,7 +1330,11 @@ async def run_application_risk_analysis_stream(app_id: str, use_demo: bool = Fal
             if orchestrator_output:
                 # Convert to legacy format
                 risk_result = convert_agent_output_to_legacy_format(orchestrator_output, app_md)
-                
+                await persist_risk_draft(settings.app.storage_root, app_id, gate.fingerprint, risk_result, {
+                    "workflow_id": orchestrator_output.workflow_id,
+                    "orchestrator_output": orchestrator_output.model_dump(mode="json"),
+                })
+
                 result_data = {
                     "application_id": app_id,
                     "risk_analysis": risk_result,
@@ -1213,30 +1343,6 @@ async def run_application_risk_analysis_stream(app_id: str, use_demo: bool = Fal
                     "execution_records": [r.model_dump(mode='json') for r in orchestrator_output.execution_records],
                 }
                 
-                # ============================================================
-                # PERSISTENCE — save to Blob Storage BEFORE emitting result.
-                # The frontend refetches the app immediately after receiving
-                # the result event; if the save hasn't finished yet, the
-                # refetch returns stale data (no risk_analysis). This race
-                # condition is especially visible for large documents where
-                # the metadata blob upload takes longer.
-                # ============================================================
-                try:
-                    app_md.agent_execution = {
-                        "workflow_id": orchestrator_output.workflow_id,
-                        "orchestrator_output": orchestrator_output.model_dump(mode='json'),
-                    }
-                    app_md.risk_analysis = risk_result
-                    # Use asyncio.to_thread so the sync blob upload doesn't block the event loop
-                    await asyncio.to_thread(save_application_metadata, settings.app.storage_root, app_md)
-                    logger.info("Metadata saved to blob storage for %s", app_id)
-                except Exception as save_err:
-                    logger.warning("Failed to save metadata (non-fatal): %s", save_err)
-                
-                # ============================================================
-                # EMIT RESULT — after blob save so the frontend refetch is
-                # guaranteed to see the updated risk_analysis data.
-                # ============================================================
                 yield f"event: result\ndata: {json.dumps(result_data, default=str)}\n\n"
                 await asyncio.sleep(0)  # flush to client
                 
@@ -1369,7 +1475,8 @@ async def get_application_risk_analysis(app_id: str):
         if not app_md:
             raise HTTPException(status_code=404, detail="Application not found")
 
-        if not app_md.risk_analysis:
+        draft = current_draft(app_md, assess_evidence(app_md))
+        if not draft:
             raise HTTPException(
                 status_code=404,
                 detail="No risk analysis found. Run risk analysis first."
@@ -1377,7 +1484,7 @@ async def get_application_risk_analysis(app_id: str):
 
         return {
             "application_id": app_id,
-            "risk_analysis": app_md.risk_analysis,
+            "risk_analysis": draft,
         }
 
     except HTTPException:
@@ -1415,7 +1522,7 @@ async def get_feature_flags():
         return {
             "agent_execution_enabled": settings.agent.enabled,
             "rag_enabled": settings.rag.enabled,
-            "automotive_claims_enabled": settings.automotive_claims.enabled,
+            "automotive_claims_enabled": automotive_claims_configured(settings),
         }
     except Exception as e:
         logger.error("Failed to get feature flags: %s", e)
@@ -2228,13 +2335,17 @@ async def chat_with_application(app_id: str, request: ChatRequest):
             rag_query = f"{request.message} Context: {doc_context}"
         
         # Get policy context - use RAG if enabled, otherwise full policies
+        iq_evidence = None
         rag_result = None
         rag_citations = []
         
         # Get persona-aware fallback context
         fallback_context = format_policies_for_persona(settings.app.prompts_root, persona)
         
-        if settings.rag.enabled:
+        if iq_endpoint():
+            iq_evidence = await pilot_policy_context(persona)
+            policies_context = iq_evidence.context or "No cited policy evidence. Defer to a reviewer."
+        elif settings.rag.enabled:
             try:
                 from app.rag.service import get_rag_service
                 
@@ -2322,8 +2433,7 @@ async def chat_with_application(app_id: str, request: ChatRequest):
         # Use chat-specific deployment if configured, otherwise fall back to main model
         chat_deployment = settings.openai.chat_deployment_name or settings.openai.deployment_name
         chat_model = settings.openai.chat_model_name or settings.openai.model_name
-        chat_api_version = settings.openai.chat_api_version or settings.openai.api_version
-        logger.info("Chat: Using deployment=%s, model=%s, api_version=%s", chat_deployment, chat_model, chat_api_version)
+        logger.info("Chat: Using deployment=%s, model=%s", chat_deployment, chat_model)
         
         # Call OpenAI in a thread pool to avoid blocking the event loop
         loop = asyncio.get_event_loop()
@@ -2336,7 +2446,6 @@ async def chat_with_application(app_id: str, request: ChatRequest):
                     max_tokens=2000,
                     deployment_override=chat_deployment,
                     model_override=chat_model,
-                    api_version_override=chat_api_version
                 )
             )
         
@@ -2365,7 +2474,9 @@ async def chat_with_application(app_id: str, request: ChatRequest):
         }
         
         # Add RAG metadata if available
-        if rag_result and not rag_result.used_fallback:
+        if iq_evidence is not None:
+            response_data["rag"] = iq_metadata(iq_evidence)
+        elif rag_result and not rag_result.used_fallback:
             response_data["rag"] = {
                 "enabled": True,
                 "chunks_retrieved": rag_result.chunks_retrieved,
@@ -2406,6 +2517,10 @@ def get_app_conversations_dir(storage_root: str, app_id: str) -> Path:
 
 def load_conversation(storage_root: str, app_id: str, conversation_id: str) -> Optional[dict]:
     """Load a conversation from disk."""
+    state = PilotState(storage_root)
+    record = state.get("conversation", app_id, conversation_id)
+    if record is not None or state.container is not None:
+        return record
     conv_file = get_app_conversations_dir(storage_root, app_id) / f"{conversation_id}.json"
     if conv_file.exists():
         try:
@@ -2416,15 +2531,15 @@ def load_conversation(storage_root: str, app_id: str, conversation_id: str) -> O
 
 
 def save_conversation(storage_root: str, app_id: str, conversation: dict) -> None:
-    """Save a conversation to disk."""
-    conv_dir = get_app_conversations_dir(storage_root, app_id)
-    conv_dir.mkdir(parents=True, exist_ok=True)
-    conv_file = conv_dir / f"{conversation['id']}.json"
-    conv_file.write_text(json.dumps(conversation, indent=2), encoding="utf-8")
+    PilotState(storage_root).put("conversation", app_id, conversation["id"], conversation)
 
 
 def list_conversations(storage_root: str, app_id: str) -> List[dict]:
     """List all conversations for an application."""
+    state = PilotState(storage_root)
+    rows = state.list("conversation", app_id)
+    if rows or state.container is not None:
+        return [summarize_conversation(row) for row in rows]
     conv_dir = get_app_conversations_dir(storage_root, app_id)
     if not conv_dir.exists():
         return []
@@ -2462,6 +2577,20 @@ def list_conversations(storage_root: str, app_id: str) -> List[dict]:
     return conversations
 
 
+def summarize_conversation(conversation: dict) -> dict:
+    messages = conversation.get("messages", [])
+    first = next((msg.get("content", "") for msg in messages if msg.get("role") == "user"), "")
+    return {
+        "id": conversation["id"],
+        "application_id": conversation["application_id"],
+        "title": conversation.get("title", "Untitled Conversation"),
+        "created_at": conversation.get("created_at", ""),
+        "updated_at": conversation.get("updated_at", ""),
+        "message_count": len(messages),
+        "preview": first[:100] + ("..." if len(first) > 100 else "") if first else None,
+    }
+
+
 def generate_conversation_title(first_message: str) -> str:
     """Generate a title from the first user message."""
     # Take first 50 chars and clean up
@@ -2476,7 +2605,7 @@ async def get_application_conversations(app_id: str):
     """List all conversations for an application."""
     try:
         settings = load_settings()
-        conversations = list_conversations(settings.app.storage_root, app_id)
+        conversations = await asyncio.to_thread(list_conversations, settings.app.storage_root, app_id)
         return {"conversations": conversations}
     except Exception as e:
         logger.error("Failed to list conversations for %s: %s", app_id, e, exc_info=True)
@@ -2484,10 +2613,19 @@ async def get_application_conversations(app_id: str):
 
 
 @app.get("/api/conversations")
-async def get_all_conversations(limit: int = 50):
+async def get_all_conversations(limit: int = Query(50, ge=1, le=100)):
     """List conversations across all applications."""
     try:
         settings = load_settings()
+        def load_summaries():
+            state = PilotState(settings.app.storage_root)
+            rows = state.list("conversation", limit=limit)
+            if rows or state.container is not None:
+                return [summarize_conversation(row) for row in rows]
+            return None
+        summaries = await asyncio.to_thread(load_summaries)
+        if summaries is not None:
+            return {"conversations": summaries}
         storage_root = Path(settings.app.storage_root)
         
         all_conversations = []
@@ -2553,7 +2691,7 @@ async def get_conversation(app_id: str, conversation_id: str):
     """Get a specific conversation with all messages."""
     try:
         settings = load_settings()
-        conversation = load_conversation(settings.app.storage_root, app_id, conversation_id)
+        conversation = await asyncio.to_thread(load_conversation, settings.app.storage_root, app_id, conversation_id)
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
         return conversation
@@ -2569,6 +2707,11 @@ async def delete_conversation(app_id: str, conversation_id: str):
     """Delete a conversation."""
     try:
         settings = load_settings()
+        state = PilotState(settings.app.storage_root)
+        if await asyncio.to_thread(state.delete, "conversation", app_id, conversation_id):
+            return {"success": True}
+        if state.container is not None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
         conv_file = get_app_conversations_dir(settings.app.storage_root, app_id) / f"{conversation_id}.json"
         if not conv_file.exists():
             raise HTTPException(status_code=404, detail="Conversation not found")
@@ -2600,7 +2743,7 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
         
         # Load or create conversation
         if request.conversation_id:
-            conversation = load_conversation(settings.app.storage_root, app_id, request.conversation_id)
+            conversation = await asyncio.to_thread(load_conversation, settings.app.storage_root, app_id, request.conversation_id)
             if not conversation:
                 raise HTTPException(status_code=404, detail="Conversation not found")
         else:
@@ -2637,13 +2780,17 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
             rag_query = f"{request.message} Context: {doc_context}"
         
         # Get policy context - use RAG if enabled, otherwise full policies
+        iq_evidence = None
         rag_result = None
         rag_citations = []
         
         # Get persona-aware fallback context
         fallback_context = format_policies_for_persona(settings.app.prompts_root, persona)
         
-        if settings.rag.enabled:
+        if iq_endpoint():
+            iq_evidence = await pilot_policy_context(persona)
+            policies_context = iq_evidence.context or "No cited policy evidence. Defer to a reviewer."
+        elif settings.rag.enabled:
             try:
                 from app.rag.service import get_rag_service
                 
@@ -2721,7 +2868,6 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
         # Use chat-specific deployment
         chat_deployment = settings.openai.chat_deployment_name or settings.openai.deployment_name
         chat_model = settings.openai.chat_model_name or settings.openai.model_name
-        chat_api_version = settings.openai.chat_api_version or settings.openai.api_version
         
         # Call OpenAI
         loop = asyncio.get_event_loop()
@@ -2734,7 +2880,6 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
                     max_tokens=2000,
                     deployment_override=chat_deployment,
                     model_override=chat_model,
-                    api_version_override=chat_api_version
                 )
             )
         
@@ -2764,11 +2909,6 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
         conversation["updated_at"] = assistant_message["timestamp"]
         
         # Save conversation
-        save_conversation(settings.app.storage_root, app_id, conversation)
-        
-        logger.info("Conversation: Saved conversation %s with %d messages", 
-                   conversation["id"], len(conversation["messages"]))
-        
         # Build response with optional RAG metadata
         response_data = {
             "conversation_id": conversation["id"],
@@ -2778,7 +2918,9 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
         }
         
         # Add RAG metadata if available
-        if rag_result and not rag_result.used_fallback:
+        if iq_evidence is not None:
+            response_data["rag"] = iq_metadata(iq_evidence)
+        elif rag_result and not rag_result.used_fallback:
             response_data["rag"] = {
                 "enabled": True,
                 "chunks_retrieved": rag_result.chunks_retrieved,
@@ -2794,6 +2936,9 @@ async def create_or_continue_conversation(app_id: str, request: ChatRequest):
                 "fallback_reason": rag_result.fallback_reason,
             }
         
+        if "rag" in response_data:
+            conversation["messages"][-1]["rag"] = response_data["rag"]
+        await asyncio.to_thread(save_conversation, settings.app.storage_root, app_id, conversation)
         return response_data
     
     except HTTPException:
@@ -3155,7 +3300,7 @@ async def list_demo_patients():
     Returns patient IDs that can be used with the orchestration endpoint.
     """
     try:
-        from data.mock.fixtures import get_patient_profiles
+        from app.agents.fixtures import get_patient_profiles
         
         profiles = get_patient_profiles()
         patients = [
@@ -3182,93 +3327,14 @@ async def list_demo_patients():
 
 @app.get("/api/agents/status")
 async def get_agent_deployment_status():
-    """
-    Get the deployment status of all underwriting agents in Azure AI Foundry.
-    
-    Returns:
-        - foundry_enabled: Whether Azure AI Foundry is configured
-        - agents: List of agent deployment statuses
-    """
-    try:
-        from app.agents.foundry_service import get_foundry_service
-        
-        service = get_foundry_service()
-        
-        if not service.is_foundry_enabled():
-            return {
-                "foundry_enabled": False,
-                "message": "Azure AI Foundry not configured. Agents run locally with deterministic rules.",
-                "agents": [],
-            }
-        
-        status = await service.check_agents_deployed()
-        
-        return {
-            "foundry_enabled": True,
-            "agents": [
-                {
-                    "agent_id": s.agent_id,
-                    "deployed": s.deployed,
-                    "foundry_id": s.foundry_id,
-                    "error": s.error,
-                }
-                for s in status.values()
-            ]
-        }
-    except Exception as e:
-        logger.error(f"Failed to check agent status: {e}", exc_info=True)
-        return {
-            "foundry_enabled": False,
-            "error": str(e),
-            "agents": [],
-        }
+    from app.agents.foundry_invoker import get_foundry_invoker
 
-
-@app.post("/api/agents/deploy")
-async def deploy_agents():
-    """
-    Deploy all underwriting agents to Azure AI Foundry.
-    
-    This will:
-    1. Check which agents are already deployed
-    2. Deploy any missing agents
-    3. Return the deployment status
-    """
-    try:
-        from app.agents.foundry_service import ensure_agents_deployed, get_foundry_service
-        
-        service = get_foundry_service()
-        
-        if not service.is_foundry_enabled():
-            raise HTTPException(
-                status_code=400, 
-                detail="Azure AI Foundry not configured. Set AZURE_AI_PROJECT_ENDPOINT in environment."
-            )
-        
-        status = await ensure_agents_deployed()
-        
-        deployed_count = sum(1 for s in status.values() if s.deployed)
-        total_count = len(status)
-        
-        return {
-            "success": deployed_count == total_count,
-            "deployed_count": deployed_count,
-            "total_count": total_count,
-            "agents": [
-                {
-                    "agent_id": s.agent_id,
-                    "deployed": s.deployed,
-                    "foundry_id": s.foundry_id,
-                    "error": s.error,
-                }
-                for s in status.values()
-            ]
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Agent deployment failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Agent deployment failed: {str(e)}")
+    invoker = get_foundry_invoker()
+    return {
+        "foundry_enabled": bool(invoker.project_endpoint),
+        "agents": [{"agent_id": name, "configured": bool(invoker.project_endpoint)}
+                   for name in invoker.hosted_agent_names],
+    }
 
 
 # =============================================================================
@@ -3296,7 +3362,7 @@ class AppleHealthConsentRequest(BaseModel):
 
 
 @app.post("/api/end-user/login")
-async def end_user_login(request: EndUserLoginRequest):
+async def end_user_login(request: EndUserLoginRequest, http_request: Request):
     """
     Create an end-user session (demo authentication).
     
@@ -3323,16 +3389,17 @@ async def end_user_login(request: EndUserLoginRequest):
             raise HTTPException(status_code=400, detail="Invalid date of birth")
         
         # Create session (SSN is NOT stored)
-        session = user_session_store.create_session(
+        session = await asyncio.to_thread(
+            user_session_store.create_session,
             first_name=request.first_name,
             last_name=request.last_name,
             date_of_birth=dob,
             biological_sex=request.biological_sex,
+            owner_object_id=http_request.state.user.object_id,
         )
         
         logger.info(
-            "END USER LOGIN: Created session %s for user %s (%s)",
-            session.session_id, session.user_id, session.profile.full_name
+            "Created a synthetic applicant session for the signed-in reviewer",
         )
         
         return {
@@ -3349,11 +3416,11 @@ async def end_user_login(request: EndUserLoginRequest):
 
 
 @app.get("/api/end-user/session/{session_id}")
-async def get_end_user_session(session_id: str):
+async def get_end_user_session(session_id: str, request: Request):
     """Get the current state of an end-user session."""
     from app.end_user import user_session_store
     
-    session = user_session_store.get_session(session_id)
+    session = await asyncio.to_thread(user_session_store.get_session, session_id, request.state.user.object_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     
@@ -3364,7 +3431,7 @@ async def get_end_user_session(session_id: str):
 
 
 @app.post("/api/end-user/connect-apple-health")
-async def connect_apple_health(request: AppleHealthConsentRequest):
+async def connect_apple_health(request: AppleHealthConsentRequest, http_request: Request):
     """
     Simulate Apple Health connection with consent.
     
@@ -3378,7 +3445,7 @@ async def connect_apple_health(request: AppleHealthConsentRequest):
     
     try:
         # Get session
-        session = user_session_store.get_session(request.session_id)
+        session = await asyncio.to_thread(user_session_store.get_session, request.session_id, http_request.state.user.object_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         
@@ -3403,7 +3470,7 @@ async def connect_apple_health(request: AppleHealthConsentRequest):
         session.apple_health_connected = True
         session.apple_health_consent_timestamp = datetime.now(timezone.utc)
         session.apple_health_data = apple_health_data.to_health_metrics_dict()
-        user_session_store.update_session(session)
+        await asyncio.to_thread(user_session_store.update_session, session)
         
         logger.info(
             "END USER APPLE HEALTH: Mock data generated for user %s - BMI=%.1f, Steps=%d, HR=%d",
@@ -3425,7 +3492,7 @@ async def connect_apple_health(request: AppleHealthConsentRequest):
         # Update session with application ID
         session.application_id = app_id
         session.application_created_at = datetime.now(timezone.utc)
-        user_session_store.update_session(session)
+        await asyncio.to_thread(user_session_store.update_session, session)
         
         # Get full health data with all 7 categories
         full_health_data = apple_health_data.to_health_metrics_dict()
@@ -3526,6 +3593,11 @@ async def _create_application_from_apple_health(
         status="completed",  # Mark as completed since we have full data
         files=[],  # No uploaded files
         persona="underwriting",  # SAME persona as underwriting
+        owner_object_id=session.owner_object_id,
+        underwriting_consent={
+            "source": "synthetic_applicant_session",
+            "verified_at": session.apple_health_consent_timestamp.isoformat(),
+        } if session.apple_health_connected and session.apple_health_consent_timestamp else None,
     )
     
     # Store the generated document markdown (like Content Understanding output)
@@ -3565,7 +3637,7 @@ async def _create_application_from_apple_health(
 
 
 @app.post("/api/end-user/run-risk-analysis/{session_id}")
-async def run_end_user_risk_analysis(session_id: str, use_demo: bool = False):
+async def run_end_user_risk_analysis(session_id: str, request: Request, use_demo: bool = False):
     """
     Run risk analysis for an end-user application.
     
@@ -3580,7 +3652,7 @@ async def run_end_user_risk_analysis(session_id: str, use_demo: bool = False):
     from app.end_user import user_session_store
     
     # Get session
-    session = user_session_store.get_session(session_id)
+    session = await asyncio.to_thread(user_session_store.get_session, session_id, request.state.user.object_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     
@@ -3607,7 +3679,7 @@ async def run_end_user_risk_analysis(session_id: str, use_demo: bool = False):
         # Update session with results
         session.risk_analysis_completed = True
         session.risk_analysis_workflow_id = result.get("workflow_id")
-        user_session_store.update_session(session)
+        await asyncio.to_thread(user_session_store.update_session, session)
         
         logger.info("=" * 60)
         logger.info("END USER AGENT EXECUTION COMPLETED")
@@ -3632,7 +3704,7 @@ async def run_end_user_risk_analysis(session_id: str, use_demo: bool = False):
 
 
 @app.get("/api/end-user/run-risk-analysis-stream/{session_id}")
-async def run_end_user_risk_analysis_stream(session_id: str, use_demo: bool = False):
+async def run_end_user_risk_analysis_stream(session_id: str, request: Request, use_demo: bool = False):
     """
     Run risk analysis with real-time progress streaming (SSE) for end-user.
     
@@ -3641,7 +3713,7 @@ async def run_end_user_risk_analysis_stream(session_id: str, use_demo: bool = Fa
     from app.end_user import user_session_store
     
     # Get session
-    session = user_session_store.get_session(session_id)
+    session = await asyncio.to_thread(user_session_store.get_session, session_id, request.state.user.object_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     
@@ -3665,7 +3737,7 @@ async def run_end_user_risk_analysis_stream(session_id: str, use_demo: bool = Fa
 
 
 @app.get("/api/end-user/application/{session_id}")
-async def get_end_user_application(session_id: str):
+async def get_end_user_application(session_id: str, request: Request):
     """
     Get the application data for an end-user session.
     
@@ -3673,7 +3745,7 @@ async def get_end_user_application(session_id: str):
     """
     from app.end_user import user_session_store
     
-    session = user_session_store.get_session(session_id)
+    session = await asyncio.to_thread(user_session_store.get_session, session_id, request.state.user.object_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     
@@ -3698,11 +3770,11 @@ async def get_end_user_application(session_id: str):
 
 
 @app.delete("/api/end-user/session/{session_id}")
-async def end_user_logout(session_id: str):
+async def end_user_logout(session_id: str, request: Request):
     """End an end-user session (logout)."""
     from app.end_user import user_session_store
     
-    deleted = user_session_store.delete_session(session_id)
+    deleted = await asyncio.to_thread(user_session_store.delete_session, session_id, request.state.user.object_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Session not found")
     

@@ -1,51 +1,30 @@
 """
 Tests for Azure AI Foundry Evaluations Integration
 
-Tests the evaluation service, agent evaluation, and workflow evaluation
-using the azure-ai-evaluation SDK.
+Tests the local evaluation service, its serialized results, and feature flags.
 
 Run with: pytest tests/test_evaluations.py -v
 """
 
-import asyncio
-import os
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
-
-# Set test environment before importing modules
-os.environ["FOUNDRY_EVALUATIONS_ENABLED"] = "false"  # Start disabled
-os.environ["AZURE_OPENAI_ENDPOINT"] = "https://test.openai.azure.com"
-os.environ["AZURE_OPENAI_API_KEY"] = "test-key"
-os.environ["AZURE_OPENAI_DEPLOYMENT_NAME"] = "gpt-4"
 
 
 class TestEvaluationConfiguration:
     """Tests for evaluation configuration and feature flag."""
     
-    def test_evaluation_disabled_by_default(self):
+    def test_evaluation_disabled_by_default(self, monkeypatch):
         """Evaluations should be disabled when env var is not set."""
-        os.environ["FOUNDRY_EVALUATIONS_ENABLED"] = "false"
+        monkeypatch.delenv("FOUNDRY_EVALUATIONS_ENABLED", raising=False)
         
         from app.agents.evaluations import is_evaluations_enabled
-        # Force reimport to pick up new env var
-        import importlib
-        import app.agents.evaluations as eval_module
-        importlib.reload(eval_module)
-        
-        assert eval_module.is_evaluations_enabled() is False
+        assert is_evaluations_enabled() is False
     
-    def test_evaluation_enabled_with_flag(self):
+    def test_evaluation_enabled_with_flag(self, monkeypatch):
         """Evaluations should be enabled when env var is 'true'."""
-        os.environ["FOUNDRY_EVALUATIONS_ENABLED"] = "true"
-        
-        import importlib
-        import app.agents.evaluations as eval_module
-        importlib.reload(eval_module)
-        
-        assert eval_module.is_evaluations_enabled() is True
-        
-        # Reset
-        os.environ["FOUNDRY_EVALUATIONS_ENABLED"] = "false"
+        monkeypatch.setenv("FOUNDRY_EVALUATIONS_ENABLED", "true")
+        from app.agents.evaluations import is_evaluations_enabled
+
+        assert is_evaluations_enabled() is True
 
 
 class TestAgentEvaluationResult:
@@ -88,8 +67,8 @@ class TestAgentEvaluationResult:
         assert result.aggregate_score == 3.75
         assert result.passed is True
     
-    def test_to_cosmos_format(self):
-        """Should convert to Cosmos DB format."""
+    def test_evaluation_serialization_preserves_metrics(self):
+        """Reports retain the metric breakdown and overall score."""
         from app.agents.evaluations import (
             AgentEvaluationResult,
             MetricScore,
@@ -108,12 +87,13 @@ class TestAgentEvaluationResult:
             duration_ms=150.0,
         )
         
-        cosmos_result = result.to_cosmos_format()
-        
-        assert cosmos_result.groundedness == 4.0
-        assert cosmos_result.relevance == 3.5
-        assert cosmos_result.custom_metrics["aggregate_score"] == 3.75
-        assert cosmos_result.custom_metrics["passed"] is True
+        report = result.model_dump(mode="json")
+        assert report["status"] == "completed"
+        assert {m["metric_name"]: m["score"] for m in report["metrics"]} == {
+            "groundedness": 4.0, "relevance": 3.5,
+        }
+        assert report["overall_score"] == 3.75
+        assert report["passed"] is True
 
 
 class TestWorkflowEvaluationResult:
@@ -124,7 +104,6 @@ class TestWorkflowEvaluationResult:
         from app.agents.evaluations import (
             AgentEvaluationResult,
             WorkflowEvaluationResult,
-            MetricScore,
             EvaluationStatus,
         )
         
@@ -160,13 +139,9 @@ class TestFoundryEvaluatorService:
     
     def test_service_disabled(self):
         """Service should skip evaluations when disabled."""
-        os.environ["FOUNDRY_EVALUATIONS_ENABLED"] = "false"
-        
-        import importlib
-        import app.agents.evaluations as eval_module
-        importlib.reload(eval_module)
-        
-        service = eval_module.FoundryEvaluatorService(enabled=False)
+        from app.agents.evaluations import FoundryEvaluatorService
+
+        service = FoundryEvaluatorService(enabled=False)
         
         assert service.enabled is False
     
@@ -206,57 +181,34 @@ class TestFoundryEvaluatorService:
 
 
 class TestEvaluationIntegration:
-    """Integration tests with mocked SDK."""
+    """Exercise the current local evaluation pipeline."""
     
     @pytest.mark.asyncio
-    async def test_evaluation_flow_with_mock_sdk(self):
-        """Should run full evaluation flow with mocked SDK."""
-        from app.agents.evaluations import (
-            FoundryEvaluatorService,
-            EvaluatorType,
-            EvaluationStatus,
-        )
+    @pytest.mark.parametrize("output,expected_pass", [
+        ({
+            "summary": "The intake form documents a submitted applicant profile and a coverage request.",
+            "risk_indicators": [{"name": "review required", "level": "moderate"}],
+            "risk_level": "moderate",
+        }, True),
+        ({"summary": "Incomplete."}, False),
+    ])
+    async def test_local_evaluation_scores_complete_and_incomplete_output(self, output, expected_pass):
+        from app.agents.evaluations import EvaluationStatus, FoundryEvaluatorService
         
         service = FoundryEvaluatorService(enabled=True)
         
-        # Mock the evaluators
-        mock_groundedness = MagicMock()
-        mock_groundedness.return_value = {
-            "groundedness": 4.0,
-            "groundedness_result": "pass",
-            "groundedness_reason": "Well grounded",
-        }
-        
-        mock_coherence = MagicMock()
-        mock_coherence.return_value = {
-            "coherence": 3.5,
-            "coherence_result": "pass",
-            "coherence_reason": "Good coherence",
-        }
-        
-        service._evaluators = {
-            EvaluatorType.GROUNDEDNESS: mock_groundedness,
-            EvaluatorType.COHERENCE: mock_coherence,
-        }
-        service._initialized = True
-        service._model_config = {"test": "config"}
-        
         result = await service.evaluate_agent(
             agent_id="HealthDataAnalysisAgent",
-            agent_input={
-                "document_context": "Patient is 45 years old with diabetes",
-                "health_metrics": {"bmi": 28.5},
-            },
-            agent_output={
-                "health_summary": "Patient shows moderate health risk",
-                "risk_indicators": [{"name": "diabetes", "level": "moderate"}],
-            },
-            context="Patient is 45 years old with diabetes",
+            agent_input={"document_context": "Sample application"},
+            agent_output=output,
         )
         
         assert result.status == EvaluationStatus.COMPLETED
-        assert len(result.metrics) >= 1
-        assert result.aggregate_score is not None
+        assert {metric.metric_name for metric in result.metrics} == {
+            "completeness", "structure", "response_length",
+        }
+        assert result.passed is expected_pass
+        assert result.aggregate_score == pytest.approx(sum(metric.score for metric in result.metrics) / 3)
 
 
 class TestAgentEvaluationConfigs:
@@ -273,10 +225,9 @@ class TestAgentEvaluationConfigs:
         
         assert config is not None
         assert config.agent_id == "HealthDataAnalysisAgent"
-        assert EvaluatorType.GROUNDEDNESS in config.evaluators
-        assert EvaluatorType.COHERENCE in config.evaluators
-        assert config.query_field == "document_context"
-        assert config.response_field == "health_summary"
+        assert EvaluatorType.COMPLETENESS in config.evaluators
+        assert EvaluatorType.STRUCTURE in config.evaluators
+        assert {"summary", "risk_indicators"} <= set(config.expected_output_fields)
     
     def test_business_rules_config(self):
         """BusinessRulesValidationAgent should have proper config."""
@@ -289,7 +240,7 @@ class TestAgentEvaluationConfigs:
         
         assert config is not None
         assert EvaluatorType.COHERENCE in config.evaluators
-        assert EvaluatorType.RELEVANCE in config.evaluators
+        assert "approved" in config.expected_output_fields
     
     def test_communication_config(self):
         """CommunicationAgent should have proper config."""
@@ -301,8 +252,8 @@ class TestAgentEvaluationConfigs:
         config = AGENT_EVALUATION_CONFIGS.get("CommunicationAgent")
         
         assert config is not None
-        assert EvaluatorType.FLUENCY in config.evaluators
         assert EvaluatorType.COHERENCE in config.evaluators
+        assert {"underwriter_message", "customer_message"} == set(config.expected_output_fields)
 
 
 if __name__ == "__main__":

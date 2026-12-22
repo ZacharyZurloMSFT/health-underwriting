@@ -1,0 +1,51 @@
+name: health-underwriting
+requiredVersions:
+  azd: '>=1.37.0'
+services:
+  ai-project:
+    host: azure.ai.project
+    endpoint: ${AZURE_AI_PROJECT_ENDPOINT}
+  evidence:
+    host: azure.ai.agent
+    kind: hosted
+    name: evidence-health-underwriting
+    project: hosted
+    language: python
+    uses: [ai-project]
+    codeConfiguration:
+      runtime: python_3_13
+      entryPoint: main.py
+    protocols:
+      - protocol: invocations
+        version: 2.0.0
+    container:
+      resources:
+        cpu: '0.5'
+        memory: 1Gi
+    env:
+      PYTHONNOUSERSITE: '1'
+      INSUREAI_AGENT_OPERATION: evidence
+      AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_OPENAI_DEPLOYMENT_NAME}
+  policy-assistant:
+    host: azure.ai.agent
+    kind: hosted
+    name: policy-assistant-health-underwriting
+    project: hosted
+    language: python
+    uses: [ai-project]
+    codeConfiguration:
+      runtime: python_3_13
+      entryPoint: main.py
+    protocols:
+      - protocol: invocations
+        version: 2.0.0
+    container:
+      resources:
+        cpu: '0.5'
+        memory: 1Gi
+    env:
+      PYTHONNOUSERSITE: '1'
+      INSUREAI_AGENT_OPERATION: communication
+      AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_OPENAI_DEPLOYMENT_NAME}
+infra:
+  provider: bicep

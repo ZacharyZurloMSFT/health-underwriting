@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
 import { ChevronDown, Check } from 'lucide-react';
 import { usePersona } from '@/lib/PersonaContext';
+import { useFeatureFlagsContext } from '@/lib/FeatureFlagsContext';
 import { getAllPersonas, PERSONA_GROUPS, PersonaConfig, PersonaStatus } from '@/lib/personas';
 import clsx from 'clsx';
 
@@ -14,10 +15,19 @@ const statusBadge: Record<PersonaStatus, { label: string; cls: string } | null> 
 
 export default function PersonaSelector() {
   const { currentPersona, personaConfig, setPersona } = usePersona();
+  const { flags, loading, error } = useFeatureFlagsContext();
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   const allPersonas = getAllPersonas();
+  const canSelect = (persona: PersonaConfig) =>
+    persona.enabled && (persona.id !== 'automotive_claims' || flags.automotive_claims_enabled);
+
+  useEffect(() => {
+    if (!loading && !error && !flags.automotive_claims_enabled && currentPersona === 'automotive_claims') {
+      setPersona('underwriting');
+    }
+  }, [currentPersona, error, flags.automotive_claims_enabled, loading, setPersona]);
 
   // Group personas by status tier
   const grouped = useMemo(() => {
@@ -41,7 +51,7 @@ export default function PersonaSelector() {
   }, []);
 
   const handleSelectPersona = (persona: PersonaConfig) => {
-    if (persona.enabled) {
+    if (canSelect(persona)) {
       setPersona(persona.id);
       setIsOpen(false);
     }
@@ -86,17 +96,20 @@ export default function PersonaSelector() {
                 {/* Persona items */}
                 {group.personas.map((persona) => {
                   const PersonaIcon = persona.icon;
-                  const badge = statusBadge[persona.status];
+                  const available = canSelect(persona);
+                  const badge = persona.id === 'automotive_claims' && !available
+                    ? { label: loading ? 'Checking' : 'Unavailable', cls: 'bg-slate-100 text-slate-500' }
+                    : statusBadge[persona.status];
                   const isSelected = currentPersona === persona.id;
 
                   return (
                     <button
                       key={persona.id}
                       onClick={() => handleSelectPersona(persona)}
-                      disabled={!persona.enabled}
+                      disabled={!available}
                       className={clsx(
                         'w-full text-left px-4 py-2 text-sm transition-colors flex items-center gap-3',
-                        persona.enabled
+                        available
                           ? 'hover:bg-slate-50 cursor-pointer'
                           : 'opacity-50 cursor-not-allowed',
                         isSelected && 'bg-indigo-50 text-indigo-700'

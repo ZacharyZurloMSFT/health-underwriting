@@ -509,7 +509,7 @@ def get_analyzer_configs() -> Dict[str, Dict[str, Any]]:
                 "estimateFieldSourceAndConfidence": True,
             },
             "models": {
-                "completion": "gpt-4.1",
+                "completion": os.getenv("AZURE_CONTENT_UNDERSTANDING_COMPLETION_MODEL", "prebuilt-analyzer-completion"),
             },
         },
         "autoClaimsImageAnalyzer": {
@@ -521,7 +521,7 @@ def get_analyzer_configs() -> Dict[str, Dict[str, Any]]:
                 "estimateFieldSourceAndConfidence": True,
             },
             "models": {
-                "completion": "gpt-4.1",
+                "completion": os.getenv("AZURE_CONTENT_UNDERSTANDING_COMPLETION_MODEL", "prebuilt-analyzer-completion"),
             },
         },
         "autoClaimsVideoAnalyzer": {
@@ -534,7 +534,7 @@ def get_analyzer_configs() -> Dict[str, Dict[str, Any]]:
                 "estimateFieldSourceAndConfidence": True,
             },
             "models": {
-                "completion": "gpt-4.1",
+                "completion": os.getenv("AZURE_CONTENT_UNDERSTANDING_COMPLETION_MODEL", "prebuilt-analyzer-completion"),
             },
         },
     }

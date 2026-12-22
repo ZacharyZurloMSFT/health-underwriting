@@ -28,7 +28,7 @@ from app.claims.policies import ClaimsPolicyLoader
 @pytest.fixture
 def sample_policies_path():
     """Path to test claims policies."""
-    return Path(__file__).parent.parent / "data" / "automotive-claims-policies.json"
+    return Path(__file__).with_name("fixtures") / "automotive-claims-policies.json"
 
 
 @pytest.fixture
@@ -191,6 +191,7 @@ class TestClaimsPolicyChunkRepository:
             chunk.embedding = [0.1] * 1536
 
         mock_conn = AsyncMock()
+        mock_conn.execute.return_value = "INSERT 0 1"
         mock_pool = MagicMock()
         mock_pool.acquire = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=mock_conn)))
 
@@ -202,7 +203,7 @@ class TestClaimsPolicyChunkRepository:
     async def test_repository_delete_by_policy(self, repository):
         """Repository can delete chunks by policy ID."""
         mock_conn = AsyncMock()
-        mock_conn.fetchval = AsyncMock(return_value=5)
+        mock_conn.execute.return_value = "DELETE 5"
         mock_pool = MagicMock()
         mock_pool.acquire = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=mock_conn)))
 
@@ -214,7 +215,7 @@ class TestClaimsPolicyChunkRepository:
     async def test_repository_get_chunk_count(self, repository):
         """Repository can get chunk count."""
         mock_conn = AsyncMock()
-        mock_conn.fetchval = AsyncMock(return_value=42)
+        mock_conn.fetchrow.return_value = (42,)
         mock_pool = MagicMock()
         mock_pool.acquire = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=mock_conn)))
 
@@ -244,33 +245,42 @@ class TestClaimsPolicyIndexer:
         assert indexer.embedding_service is not None
         assert indexer.repository is not None
 
-    @pytest.mark.asyncio
-    async def test_indexer_generates_embeddings(self, indexer, chunker, sample_policy):
-        """T079: Indexer generates embeddings for chunks."""
+    def test_indexer_generates_embeddings(self, indexer, chunker, sample_policy):
+        """T079: Indexer assigns each chunk's embedding in order across batches."""
         chunks = chunker.chunk_policy(sample_policy)
 
-        mock_embeddings = [[0.1] * 1536 for _ in chunks]
-        with patch.object(indexer.embedding_service, "get_embeddings_batch", return_value=mock_embeddings):
-            result = indexer._add_embeddings(chunks)
+        embeddings = [[float(i)] * 1536 for i in range(len(chunks))]
+        batches = [embeddings[i:i + 2] for i in range(0, len(chunks), 2)]
+        with patch.object(indexer.embedding_service, "get_embeddings_batch", side_effect=batches) as embed:
+            indexer._embed_chunks(chunks, batch_size=2)
 
-            for chunk in result:
-                assert chunk.embedding is not None
-                assert len(chunk.embedding) == 1536
+        assert [chunk.embedding for chunk in chunks] == embeddings
+        assert [text for call in embed.call_args_list for text in call.args[0]] == [
+            chunk.content for chunk in chunks
+        ]
 
     @pytest.mark.asyncio
     async def test_indexer_index_policies_pipeline(self, indexer, all_policies):
         """Indexer runs full pipeline: chunk -> embed -> store."""
         mock_pool = MagicMock()
         mock_conn = AsyncMock()
+        mock_conn.execute.return_value = "INSERT 0 1"
         mock_pool.acquire = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=mock_conn)))
 
-        with patch("app.claims.indexer.get_pool", return_value=mock_pool):
-            with patch.object(indexer.embedding_service, "get_embeddings_batch") as mock_embed:
-                mock_embed.return_value = [[0.1] * 1536] * 100  # Return enough embeddings
+        with (
+            patch("app.claims.indexer.get_pool", return_value=mock_pool),
+            patch.object(
+                indexer.embedding_service,
+                "get_embeddings_batch",
+                side_effect=lambda texts: [[0.1] * 1536 for _ in texts],
+            ) as mock_embed,
+        ):
+            result = await indexer.index_policies()
 
-                total = await indexer.index_policies(all_policies)
-                assert total > 0
-                mock_embed.assert_called()
+        assert result["status"] == "success"
+        assert result["policies_indexed"] == len(all_policies)
+        assert result["chunks_created"] == result["chunks_stored"] > 0
+        assert sum(len(call.args[0]) for call in mock_embed.call_args_list) == result["chunks_stored"]
 
 
 # ============================================================================
