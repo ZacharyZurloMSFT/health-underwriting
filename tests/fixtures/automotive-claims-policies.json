@@ -1,0 +1,57 @@
+{
+  "version": "1.0",
+  "description": "Fictional policy criteria for automated tests only.",
+  "policies": [
+    {
+      "id": "DMG-SEV-001",
+      "category": "damage_assessment",
+      "subcategory": "severity_rating",
+      "name": "Damage Severity Classification",
+      "description": "Classify observed damage.",
+      "criteria": [
+        {"id": "DMG-SEV-001-A", "condition": "Cosmetic damage to one area", "severity": "Minor", "action": "Inspect the area", "rationale": "Damage is localized."},
+        {"id": "DMG-SEV-001-B", "condition": "Moderate damage or more than one area", "severity": "Moderate", "action": "Review repair estimate", "rationale": "More than one component may require repair."},
+        {"id": "DMG-SEV-001-C", "condition": "Structural damage or multiple damaged components", "severity": "Heavy", "action": "Request inspection", "rationale": "Structural condition needs review."},
+        {"id": "DMG-SEV-001-D", "condition": "Major structural damage and extensive repair cost", "severity": "Total Loss", "action": "Request appraisal", "rationale": "Repair may not be viable."}
+      ],
+      "modifying_factors": [{"factor": "Vehicle age", "impact": "Check the vehicle's current value."}]
+    },
+    {
+      "id": "LIA-001",
+      "category": "liability",
+      "subcategory": "collision",
+      "name": "Collision liability example",
+      "description": "Record the evidence relevant to a collision.",
+      "criteria": [
+        {"id": "LIA-001-A", "condition": "Rear-end collision", "liability_determination": "Following vehicle 100% at fault", "action": "Review incident report", "rationale": "The accident evidence supports fault determination."},
+        {"id": "LIA-001-B", "condition": "Intersection or multi-vehicle collision", "liability_determination": "50/50 comparative fault for this example", "action": "Review witness accounts", "rationale": "Multiple drivers may have contributed."}
+      ]
+    },
+    {
+      "id": "FRD-001",
+      "category": "fraud_detection",
+      "subcategory": "review",
+      "name": "Claim review indicators",
+      "description": "Flag cases for review without making a fraud finding.",
+      "criteria": [
+        {"id": "FRD-001-A", "condition": "Claim within 30 days of policy inception", "risk_level": "High", "action": "Refer for review", "rationale": "Verify the timing."},
+        {"id": "FRD-001-B", "condition": "Repair estimate exceeds observed damage costs by 50%", "risk_level": "Moderate", "action": "Compare itemized costs", "rationale": "The estimates differ substantially."},
+        {"id": "FRD-001-C", "condition": "Multiple claims within 12 months", "risk_level": "Moderate", "action": "Review claim history", "rationale": "Verify recent claim records."},
+        {"id": "FRD-001-D", "condition": "Documented damage is inconsistent with the report", "risk_level": "Moderate", "action": "Request clarification", "rationale": "Check the source evidence."},
+        {"id": "FRD-001-E", "condition": "No police report on a high-value claim", "risk_level": "Moderate", "action": "Request supporting documentation", "rationale": "The report is missing."}
+      ]
+    },
+    {
+      "id": "PAY-001",
+      "category": "payout_calculation",
+      "subcategory": "repair_estimate",
+      "name": "Repair estimate review",
+      "description": "Compare a repair estimate with the documented damage.",
+      "criteria": [
+        {"id": "PAY-001-A", "condition": "Estimate is consistent with the assessed damage", "action": "Record the result", "rationale": "The estimate is within the expected range."},
+        {"id": "PAY-001-B", "condition": "Estimate exceeds the expected range", "action": "Refer for review", "rationale": "Ask for an itemized estimate."},
+        {"id": "PAY-001-C", "condition": "Estimate substantially exceeds the range or labor cost is unsupported", "action": "Request independent appraisal", "rationale": "Verify repair and labor costs."}
+      ]
+    }
+  ]
+}

@@ -206,7 +206,7 @@ class TestAssessmentEndpoints:
             "id": "assess-1",
             "status": "completed",
             "created_at": "2026-01-20T00:00:00Z",
-            "damage": {"severity": "Moderate", "description": "Front-end damage", "affected_areas": ["hood", "bumper"], "confidence": 0.85, "policy_references": ["DMG-SEV-001"]},
+            "overall_severity": "Moderate",
             "overall_recommendation": "Approve with review",
             "requires_review": True,
             "policy_citations": [],
@@ -218,7 +218,7 @@ class TestAssessmentEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert data["claim_id"] == "test-claim"
-        assert data["damage"]["severity"] == "Moderate"
+        assert data["overall_severity"] == "Moderate"
 
     @patch("app.claims.api.load_settings")
     @patch("app.claims.api.ClaimsMediaRepository")
@@ -269,11 +269,11 @@ class TestPolicySearchEndpoints:
     """Tests for policy search endpoints."""
 
     @patch("app.claims.api.load_settings")
-    @patch("app.claims.api.ClaimsPolicySearchService")
+    @patch("app.claims.api.AutomotiveClaimsPolicySearchService")
     def test_policy_search_endpoint(self, mock_service_class, mock_settings, test_client):
         """T095: Policy search endpoint exists."""
         mock_service = MagicMock()
-        mock_service.semantic_search = AsyncMock(return_value=[])
+        mock_service.hybrid_search = AsyncMock(return_value=[])
         mock_service_class.return_value = mock_service
 
         response = test_client.post(
@@ -284,9 +284,12 @@ class TestPolicySearchEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert data["query"] == "damage assessment"
+        mock_service.hybrid_search.assert_awaited_once_with(
+            query="damage assessment", top_k=5, similarity_threshold=0.3,
+        )
 
     @patch("app.claims.api.load_settings")
-    @patch("app.claims.api.ClaimsPolicySearchService")
+    @patch("app.claims.api.AutomotiveClaimsPolicySearchService")
     def test_policy_search_with_category(self, mock_service_class, mock_settings, test_client):
         """Search with category filter."""
         mock_service = MagicMock()
@@ -299,7 +302,9 @@ class TestPolicySearchEndpoints:
         )
 
         assert response.status_code == 200
-        mock_service.filtered_search.assert_called_once()
+        mock_service.filtered_search.assert_awaited_once_with(
+            query="total loss", category="damage_assessment", top_k=5, similarity_threshold=0.3,
+        )
 
 
 # ============================================================================
@@ -323,8 +328,8 @@ class TestMediaEndpoints:
         
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 1
-        assert data[0]["filename"] == "photo.jpg"
+        assert data["total_count"] == 1
+        assert data["media_items"][0]["filename"] == "photo.jpg"
 
     @patch("app.claims.api.load_settings")
     @patch("app.claims.api.ClaimsMediaRepository")
@@ -332,7 +337,8 @@ class TestMediaEndpoints:
         """T097: Get keyframes endpoint exists."""
         mock_repo = AsyncMock()
         mock_repo.get_keyframes = AsyncMock(return_value=[
-            {"keyframe_id": "kf1", "timestamp_seconds": 5.0, "frame_number": 150, "url": "http://example.com/kf1.jpg"},
+            {"media_id": "m1", "keyframe_id": "kf1", "timestamp_seconds": 5.0, "url": "https://example.com/kf1.jpg"},
+            {"media_id": "m2", "keyframe_id": "kf2", "timestamp_seconds": 6.0, "url": "https://example.com/kf2.jpg"},
         ])
         mock_repo_class.return_value = mock_repo
 
@@ -340,8 +346,8 @@ class TestMediaEndpoints:
         
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 1
-        assert data[0]["timestamp_seconds"] == 5.0
+        assert data["total_keyframes"] == 1
+        assert data["keyframes"][0]["timestamp"] == 5.0
 
     @patch("app.claims.api.load_settings")
     @patch("app.claims.api.ClaimsMediaRepository")

@@ -90,23 +90,22 @@ class TestLegacyRiskAnalysisPath:
     @pytest.mark.asyncio
     async def test_legacy_path_called_when_disabled(self, mock_app_metadata):
         """Legacy risk analysis should be called when agent execution is disabled."""
-        from app.processing import run_risk_analysis
+        from app import processing
         from app.config import load_settings
         
         with patch.dict(os.environ, {"AGENT_EXECUTION_ENABLED": "false"}):
             settings = load_settings()
             assert settings.agent.enabled is False
             
-            # Verify legacy function can be called
-            with patch('app.processing.run_risk_analysis') as mock_run:
-                mock_run.return_value = {
-                    "timestamp": "2026-01-30T12:00:00Z",
-                    "parsed": {"overall_risk_level": "Low"},
-                    "raw": "{}",
-                }
-                
-                result = run_risk_analysis(settings, mock_app_metadata)
-                # Function was called (not mocked in this context but validates import)
+            with patch.object(processing, "chat_completion", return_value={
+                "content": '{"overall_risk_level":"Low"}',
+                "usage": {"total_tokens": 12},
+            }) as completion, patch.object(processing, "TOKEN_TRACKING_AVAILABLE", False):
+                result = processing.run_risk_analysis(settings, mock_app_metadata, persist=False)
+
+            completion.assert_called_once()
+            assert result["parsed"]["overall_risk_level"] == "Low"
+            assert result["usage"]["total_tokens"] == 12
     
     def test_legacy_response_format(self):
         """Legacy risk analysis should return expected response format."""

@@ -29,7 +29,9 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --locked
       - run: uv run --locked pytest --ignore=tests/integration
-      - run: |
+      - name: Validate Bicep templates
+        run: |
+          az bicep install --only-show-errors
           for file in infra/*.bicep; do
             az bicep build --file "$file" --stdout > /dev/null
           done

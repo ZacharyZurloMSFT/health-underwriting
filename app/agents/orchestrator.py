@@ -224,7 +224,7 @@ class AgentExecutionRecord(AgentInput):
     """Record of a single agent execution in the workflow."""
     
     agent_id: str = Field(..., description="ID of the agent")
-    step_number: int = Field(..., description="Execution order (1-7)")
+    step_number: int = Field(..., description="Execution order within the workflow")
     execution_id: str = Field(..., description="Unique execution ID")
     timestamp: datetime = Field(..., description="When agent completed")
     execution_time_ms: float = Field(..., description="Execution time in ms")
@@ -1539,13 +1539,13 @@ class OrchestratorAgent:
         input_data = {
             "health_metrics": health_metrics.model_dump(),
             "patient_profile": patient_profile.model_dump(),
-            # Explicit biometrics for tool calls
-            "biometrics": {
+        }
+        if self._use_foundry:
+            input_data["biometrics"] = {
                 "age": age,
                 "height_cm": height_cm,
                 "weight_kg": weight_kg,
             }
-        }
         
         tools_used = []
         
@@ -2333,7 +2333,7 @@ Return JSON:
                         "patient_profile": patient_profile.model_dump(mode='json'),
                     },
                     execution_context=context,
-                    step_number=6,
+                    step_number=3,
                 )
                 parsed = result.get("parsed") or {}
                 
@@ -2416,7 +2416,7 @@ Return JSON:
         context.store_output(
             "CommunicationAgent", 
             output, 
-            step_number=4,
+            step_number=3,
             actual_inputs=actual_inputs,
             tools_invoked=tools_used
         )

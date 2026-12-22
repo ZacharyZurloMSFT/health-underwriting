@@ -489,6 +489,19 @@ cd frontend && npm run dev -- --hostname 127.0.0.1
 | **API Docs** | http://localhost:8000/docs |
 | **End User Portal** | http://localhost:3000 (select "End User" persona) |
 
+### Run the backend CI checks
+
+From the repository root, run the same backend test suite as GitHub Actions:
+
+```bash
+uv sync --locked
+uv run --locked pytest --ignore=tests/integration
+```
+
+The local underwriting workflow and the Automotive Claims policy tests use test
+fixtures and mocks. This suite does not verify calls to a live Foundry project
+or a deployed claims database.
+
 ---
 
 ## Deployment Guide

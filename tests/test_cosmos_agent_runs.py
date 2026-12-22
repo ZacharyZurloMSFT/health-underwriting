@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.agents.orchestrator import AgentExecutionRecord
 from app.cosmos.models import (
     AgentDefinitionSnapshot,
     AgentRunDocument,
@@ -61,11 +62,8 @@ def cosmos_settings_unconfigured():
 @pytest.fixture
 def sample_orchestrator_output():
     """Create a mock OrchestratorOutput for testing."""
-    from unittest.mock import MagicMock
-    
-    # Create mock execution records
     records = [
-        MagicMock(
+        AgentExecutionRecord(
             agent_id="HealthDataAnalysisAgent",
             step_number=1,
             execution_id=str(uuid4()),
@@ -73,9 +71,11 @@ def sample_orchestrator_output():
             execution_time_ms=5000.0,
             success=True,
             output_summary="Identified 5 risk indicators",
+            actual_inputs={"example": "health input"},
+            actual_outputs={"risk_indicators": 5},
         ),
-        MagicMock(
-            agent_id="BusinessRulesValidationAgent",
+        AgentExecutionRecord(
+            agent_id="PolicyRiskAgent",
             step_number=2,
             execution_id=str(uuid4()),
             timestamp=datetime.now(timezone.utc),
@@ -83,7 +83,7 @@ def sample_orchestrator_output():
             success=True,
             output_summary="Approved with 15% adjustment",
         ),
-        MagicMock(
+        AgentExecutionRecord(
             agent_id="CommunicationAgent",
             step_number=3,
             execution_id=str(uuid4()),
@@ -319,20 +319,28 @@ class TestCosmosServiceInitialization:
         service = CosmosAgentRunsService(settings=cosmos_settings_configured)
         
         # Mock the Azure SDK components
-        with patch('app.cosmos.service.DefaultAzureCredential') as mock_cred, \
+        with patch('app.cosmos.service.DefaultAzureCredential'), \
              patch('app.cosmos.service.CosmosClient') as mock_client:
             
             mock_database = MagicMock()
             mock_container = MagicMock()
             mock_client_instance = MagicMock()
-            mock_client_instance.create_database_if_not_exists.return_value = mock_database
-            mock_database.create_container_if_not_exists.return_value = mock_container
+            mock_client_instance.get_database_client.return_value = mock_database
+            mock_database.get_container_client.return_value = mock_container
             mock_client.return_value = mock_client_instance
             
             result = await service.initialize()
         
         assert result is True
         assert service.is_available is True
+        mock_client_instance.get_database_client.assert_called_once_with(
+            cosmos_settings_configured.database_name
+        )
+        assert [call.args[0] for call in mock_database.get_container_client.call_args_list] == [
+            cosmos_settings_configured.agent_runs_container,
+            cosmos_settings_configured.token_tracking_container,
+            cosmos_settings_configured.evaluations_container,
+        ]
 
 
 # =============================================================================
@@ -448,7 +456,9 @@ class TestCreateDocumentFromOrchestratorOutput:
         # Verify agent steps
         assert len(doc.agents) == 3
         assert doc.agents[0].agent_id == "HealthDataAnalysisAgent"
-        assert doc.agents[1].agent_id == "BusinessRulesValidationAgent"
+        assert doc.agents[0].inputs == {"example": "health input"}
+        assert doc.agents[0].outputs == {"risk_indicators": 5}
+        assert doc.agents[1].agent_id == "PolicyRiskAgent"
         
         # Verify orchestration summary
         assert doc.orchestration_summary.status == OrchestrationStatus.SUCCESS
